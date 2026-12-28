@@ -25,7 +25,7 @@ function memoryStore() {
     async put(key, body, {match}) {
       await this.beforePut?.(key, match);
       const current = objects.get(key)?.generation ?? '0';
-      if (match !== current) throw Object.assign(new Error('precondition'), {status: 412});
+      if (match !== current) throw Object.assign(new Error('precondition'), {status: 412, code: 'conflict'});
       const record = {body, generation: String(++counter)};
       objects.set(key, record);
       await this.afterPut?.(key);
@@ -219,7 +219,11 @@ test('a separate owner edit wins a race and later imports preserve cleared field
     c.tags[0].title = 'Owner name';
     c.tags.push({id:'owner-tag',title:'Owner only'});
   });
-  revision.tagIndex = await replace(revision.tagIndex,i => { i.postings = {'owner-tag':[0]}; });
+  // This revision carries unfamiliar indexes. The importer must derive v1
+  // postings from the preserved catalog when it next saves only source state.
+  revision.indexVersion = 2;
+  revision.textIndex = {key:'future-index/text'};
+  revision.tagIndex = {key:'future-index/tags'};
   revision.sources[0].state = await replace(revision.sources[0].state,s => {
     s.ownerFields[photoId] = {description:'cleared'};
     s.ownerTagNames[tagId] = 'set';
@@ -250,14 +254,22 @@ test('a separate owner edit wins a race and later imports preserve cleared field
   assert.deepEqual(reopened.source.ownerFields,edited.source.ownerFields);
   assert.deepEqual(reopened.source.memberships,edited.source.memberships);
   assert.deepEqual(reopened.assets[0],edited.assets[0]);
+  const head = JSON.parse(await (await store.get('library/head.json')).body.text());
+  const current = JSON.parse(await (await store.get('library/' + head.manifest.key)).body.text());
+  assert.equal(current.indexVersion,1);
+  assert.deepEqual(current.catalog,revision.catalog);
+  const tagBytes = await (await store.get('library/' + current.tagIndex.key)).body.arrayBuffer();
+  assert.deepEqual(JSON.parse(gunzipSync(tagBytes)).postings,{'owner-tag':[0]});
 });
 
-test('distinguishes an immutable upload transport failure from an unknown head outcome', async () => {
+test('distinguishes failed staging and a rejected head write from an unknown head outcome', async () => {
   const store = memoryStore(), repo = createFlickrRepository(store);
   const p = completePlan(await repo.readFlickrImport(sourceKey));
   store.beforePut = () => {throw new TypeError('network interrupted');};
   assert.deepEqual(await repo.publishFlickrImport(p),{status:'failed',code:'storage'});
   assert.equal(store.objects.has('library/head.json'),false);
+  store.beforePut = key => {if (key.endsWith('/head.json')) throw Object.assign(Error(),{status:403});};
+  assert.deepEqual(await repo.publishFlickrImport(p),{status:'failed',code:'denied'});
   store.beforePut = key => {if (key.endsWith('/head.json')) throw new TypeError('network interrupted');};
   assert.deepEqual(await repo.publishFlickrImport(p),{status:'outcomeUnknown',operationId:p.operationId,code:'storage'});
 });
@@ -306,7 +318,7 @@ test('rejects unusable extended metadata without advancing the head', async () =
   }
 });
 
-test('published v1 catalogs reopen with additional optional photo and album fields', async () => {
+test('published catalog v1 snapshots reopen with additional optional photo and album fields', async () => {
   const store = memoryStore();
   const repo = createFlickrRepository(store);
   const old = await repo.readFlickrImport(sourceKey);

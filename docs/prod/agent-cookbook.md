@@ -138,14 +138,14 @@ active account, region, and resource names before making changes.
 
 **Before pasting, replace `<PHOTO_DIRECTORY>` with the absolute path of the
 folder you intend to upload.** Choose either GCS or S3 and fill in the
-destination bucket, prefix, and tags. Use a separate prefix when the existing
-library still receives updates from the standalone Flickr importer.
+destination bucket, prefix, and tags. The web client and current Flickr
+importer can both publish to the same GCS library.
 [Library compatibility and import limits](library-compatibility.md)
 
 For a few JPEGs, use the web client's **Import** dialog. For a directory,
 extend that flow and reuse Flickr preview or metadata code where it fits.
 The web client already supports both providers and publishes v2 manifests.
-The standalone Flickr importer writes v1 to GCS and expects Flickr ZIPs.
+The Flickr importer reads v1 and v2 libraries, writes v2 to GCS, and accepts Flickr ZIPs.
 [Web client import design](../dev/web-client/SPEC.md#repository-indexing-and-imports) · [Storage format and publication](../dev/storage/SPEC.md#library-format-and-publication)
 
 ```text

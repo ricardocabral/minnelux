@@ -1,42 +1,20 @@
+import { createRevisionPublisher, maxSnapshot, snapshotDescriptor, snapshotKey, sourceStateDirectory } from '../../../shared/publication/revisions.mjs'
+import type { Descriptor, Manifest, Observation, Source } from '../../../shared/publication/revisions.mjs'
 import { sha256 } from '@noble/hashes/sha2.js'
 import { buildPostings, validatePostings } from '../search/search.ts'
-import type { ObjectStore, WriteCondition } from '../storage/contract.ts'
+import type { ObjectStore } from '../storage/contract.ts'
 import { boundedBody, checkCancellation, record } from '../storage/io.ts'
-import { addedDatePattern, hashPattern, previewTypes, relativeKey, validateCatalog, validateMediaReference } from './catalog.ts'
+import { addedDatePattern, previewTypes, relativeKey, validateCatalog, validateMediaReference } from './catalog.ts'
 import type {
   CatalogV1, IndexLoad, LibraryIntent, LibraryRepository, PinnedLibrary,
   PublishFailure, PublishResult, StoredObjectRef, TagV1,
 } from './contract.ts'
 
-const maxHead = 64 * 1024
-const maxManifest = 4 * 1024 * 1024
-const maxSnapshot = 128 * 1024 * 1024
 const maxOriginal = 48 * 1024 * 1024
 const maxPreview = 4 * 1024 * 1024
-const maxReceipts = 64
-const revisionPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const utf8 = new TextEncoder()
 const textDecoder = new TextDecoder('utf-8', {fatal: true})
 
-type Descriptor = {key: string; sha256: string; byteLength: number}
-type Source = {
-  binding: {sourceKey: string; label: string; flickrAccountId?: string}
-  state: Descriptor
-}
-type LibraryReceipt = {operationId: string; fingerprint: string; committedRevisionId: string}
-type FlickrReceipt = LibraryReceipt & {sourceKey: string}
-type Manifest = {
-  revisionId: string
-  catalog: Descriptor
-  textIndex: unknown
-  tagIndex: unknown
-  indexVersion: unknown
-  tokenizerVersion: unknown
-  sources: Source[]
-  receipts: FlickrReceipt[]
-  libraryReceipts: LibraryReceipt[]
-}
-type Observation = {condition: WriteCondition; manifest: Manifest | null; baseToken: string}
 type PinState = {manifest: Manifest | null; catalog: CatalogV1; previews: Map<string, StoredObjectRef>;
   indexes: Map<'text' | 'tags', IndexLoad>}
 
@@ -94,10 +72,6 @@ function nonempty(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0
 }
 
-function validRevision(value: unknown): value is string {
-  return typeof value === 'string' && revisionPattern.test(value)
-}
-
 function parseJson(json: Uint8Array): unknown {
   try {
     return JSON.parse(textDecoder.decode(json))
@@ -109,68 +83,6 @@ function parseJson(json: Uint8Array): unknown {
 function version(value: unknown): Record<string, unknown> & {version: number} {
   assertCondition(record(value) && typeof value.version === 'number' && Number.isInteger(value.version), 'corrupt')
   return value as Record<string, unknown> & {version: number}
-}
-
-function descriptor(value: unknown, expectedKey: (sha: string) => string, limit: number): Descriptor {
-  assertCondition(record(value) && nonempty(value.sha256) && hashPattern.test(value.sha256) &&
-    typeof value.byteLength === 'number' && Number.isSafeInteger(value.byteLength) &&
-    value.byteLength >= 0 && value.byteLength <= limit && value.key === expectedKey(value.sha256), 'corrupt')
-  return value as Descriptor
-}
-
-function snapshotKey(directory: string, sha: string): string {
-  return directory + '/' + sha + '.json.gz'
-}
-
-function sourceDirectory(sourceKey: string): string {
-  return 'sources/flickr/' + hex(utf8.encode(sourceKey)) + '/state'
-}
-
-function decodeManifest(value: unknown, revisionId: string): Manifest {
-  const data = version(value)
-  assertCondition(data.version === 1 || data.version === 2, 'unsupportedVersion')
-  assertCondition(data.revisionId === revisionId && (data.parentRevisionId === null || validRevision(data.parentRevisionId)) &&
-    Array.isArray(data.sources), 'corrupt')
-
-  const keys = new Set<string>()
-  const accounts = new Set<string>()
-  const sources = data.sources.map((source: unknown) => {
-    assertCondition(record(source) && record(source.binding), 'corrupt')
-    const {sourceKey, label, flickrAccountId} = source.binding
-    assertCondition(nonempty(sourceKey) && sourceKey.length <= 200 && !keys.has(sourceKey) && nonempty(label) &&
-      (flickrAccountId === undefined || (nonempty(flickrAccountId) && !accounts.has(flickrAccountId))), 'corrupt')
-    keys.add(sourceKey)
-    if (flickrAccountId) accounts.add(flickrAccountId)
-    descriptor(source.state, sha => snapshotKey(sourceDirectory(sourceKey), sha), maxSnapshot)
-    return source as Source
-  })
-  function receipts(value: unknown, flickr: true): FlickrReceipt[]
-  function receipts(value: unknown, flickr: false): LibraryReceipt[]
-  function receipts(value: unknown, flickr: boolean): LibraryReceipt[] {
-    assertCondition(Array.isArray(value) && value.length <= maxReceipts, 'corrupt')
-    const seen = new Set<string>()
-    for (const receipt of value) {
-      assertCondition(record(receipt) && nonempty(receipt.operationId) && validRevision(receipt.committedRevisionId) &&
-        typeof receipt.fingerprint === 'string' && hashPattern.test(receipt.fingerprint) &&
-        (!flickr || (typeof receipt.sourceKey === 'string' && keys.has(receipt.sourceKey))), 'corrupt')
-      const id = JSON.stringify([flickr ? receipt.sourceKey : null, receipt.operationId])
-      assertCondition(!seen.has(id), 'corrupt')
-      seen.add(id)
-    }
-    return value
-  }
-
-  return {
-    revisionId,
-    catalog: descriptor(data.catalog, sha => snapshotKey('catalog', sha), maxSnapshot),
-    textIndex: data.textIndex,
-    tagIndex: data.tagIndex,
-    indexVersion: data.indexVersion,
-    tokenizerVersion: data.tokenizerVersion,
-    sources,
-    receipts: receipts(data.receipts, true),
-    libraryReceipts: data.version === 2 ? receipts(data.libraryReceipts, false) : [],
-  }
 }
 
 type Upload = {blob: Blob; sha256: string; kind: 'original' | 'preview'}
@@ -292,24 +204,25 @@ export function createLibraryRepository(
     }
   }
 
-  async function observe(signal?: AbortSignal): Promise<Observation> {
-    checkCancellation(signal)
-    const response = await store.readForUpdate(keyFor('head.json'), {signal, maxBytes: maxHead})
-    checkCancellation(signal)
-    let manifest: Manifest | null = null
-    if (response) {
-      assertCondition(response.body.byteLength <= maxHead && nonempty(response.token), 'corrupt')
-      const head = version(parseJson(response.body))
-      assertCondition(head.version === 1, 'unsupportedVersion')
-      const revisionId = head.revisionId
-      assertCondition(validRevision(revisionId), 'corrupt')
-      const ref = descriptor(head.manifest, () => 'revisions/' + revisionId + '.json', maxManifest)
-      manifest = decodeManifest(await storedJson(ref, false, signal), revisionId)
-    }
-    const condition: WriteCondition = response === null ? {kind: 'create'} : {kind: 'match', token: response.token}
-    const baseToken = await hash(canonical([id, libraryPrefix, response?.token ?? null, manifest?.revisionId ?? null]))
-    checkCancellation(signal)
-    return {condition, manifest, baseToken}
+  const publication = createRevisionPublisher({
+    readHead: (key, maxBytes, signal) => store.readForUpdate(keyFor(key), {maxBytes, signal}),
+    readManifest: (ref, signal) => storedBytes({key: ref.key, byteLength: ref.byteLength}, signal),
+    stageManifest: immutable,
+    writeHead: (key, body, condition, signal) => store.write(keyFor(key), body, condition, {signal}),
+    headWriteFailure(error) {
+      const code = errorCode(error)
+      const status = record(error) ? error.status : undefined
+      if (code === 'conflict') return 'conflict'
+      if ((record(error) && error.dispatched === false) || code === 'denied' ||
+          (code === 'expired' && (status === 401 || status === 403)) || (code === 'limit' && status === 413)) return 'rejected'
+      return 'unknown'
+    },
+    failure,
+    manifestLimitFailure: 'storage',
+  }, hash)
+
+  function tokenFor({condition, manifest}: Observation): Promise<string> {
+    return hash(canonical([id, libraryPrefix, condition.kind === 'match' ? condition.token : null, manifest?.revisionId ?? null]))
   }
 
   async function catalogAt(manifest: Manifest | null, signal?: AbortSignal): Promise<CatalogV1> {
@@ -322,7 +235,9 @@ export function createLibraryRepository(
 
   async function open(signal?: AbortSignal): Promise<PinnedLibrary> {
     try {
-      const {manifest, baseToken} = await observe(signal)
+      const observed = await publication.observe(signal)
+      const {manifest} = observed
+      const baseToken = await tokenFor(observed)
       const catalog = await catalogAt(manifest, signal)
       checkCancellation(signal)
       const pin = {revisionId: manifest?.revisionId ?? null, baseToken, catalog}
@@ -350,7 +265,7 @@ export function createLibraryRepository(
     } else {
       try {
         const input = kind === 'text' ? manifest.textIndex : manifest.tagIndex
-        const ref = descriptor(input, sha => snapshotKey('index/' + kind, sha), maxSnapshot)
+        const ref = snapshotDescriptor(input, 'index/' + kind)
         const value = version(await storedJson(ref, true, signal))
         assertCondition(value.version === 1, 'unsupportedVersion')
         assertCondition(validatePostings(kind, value, catalog), 'corrupt')
@@ -485,73 +400,40 @@ export function createLibraryRepository(
     const membership = intent.present ? 'add' : 'remove'
     if (existing?.owner === membership) return {changed: present !== intent.present, sources}
     state.memberships[photoId] = {...row, [intent.tagId]: {...existing, owner:membership}}
-    const updated = await saveSnapshot(sourceDirectory(sourceKey), state, signal)
+    const updated = await saveSnapshot(sourceStateDirectory(sourceKey), state, signal)
     return {changed: true, sources: sources.map(source => source === owner ? {...source, state:updated} : source)}
   }
 
   async function publish(input: LibraryIntent, {mode = 'publish', signal}: {mode?: 'publish' | 'recover'; signal?: AbortSignal} = {}): Promise<PublishResult> {
-    const unknown = (code?: PublishFailure): PublishResult =>
-      ({status:'outcomeUnknown', operationId:input.operationId, ...(code ? {code} : {})})
-    const stale = (): PublishResult => mode === 'recover' ? unknown() : {status: 'stale'}
-    let stage: 'prepare' | 'observe' | 'write' = 'prepare'
+    let prepared: PreparedIntent
     try {
       assertCondition(mode === 'publish' || mode === 'recover', 'invalidPlan')
-      const prepared = await prepare(input, signal)
-      const receipt = (manifest: Manifest | null): PublishResult | undefined => {
-        const match = manifest?.libraryReceipts.find(item => item.operationId === prepared.intent.operationId)
-        if (match) return match.fingerprint === prepared.fingerprint
-          ? {status:'published', revisionId:match.committedRevisionId}
-          : {status:'failed', code:'invalidPlan'}
-      }
-      stage = 'observe'
-      const current = await observe(signal)
-      const m = current.manifest
-      const recovered = receipt(m)
-      if (recovered) return recovered
-      if (current.baseToken !== prepared.intent.baseToken) return stale()
-      stage = 'write'
-      const catalog = await catalogAt(m, signal)
-      const {changed, sources} = await apply(prepared, catalog, m?.sources ?? [], signal)
-      if (!changed) return {status:'unchanged', revisionId:m?.revisionId ?? null}
-      const revisionId = crypto.randomUUID()
+      prepared = await prepare(input, signal)
+    } catch (error) {
+      const code = failure(error)
+      return mode === 'recover' && code !== 'invalidPlan'
+        ? {status:'outcomeUnknown', operationId:input.operationId, code}
+        : {status:'failed', code}
+    }
+
+    return publication.publish({
+      operationId: prepared.intent.operationId,
+      fingerprint: prepared.fingerprint,
+      async matchesBase(current) {
+        return await tokenFor(current) === prepared.intent.baseToken
+      },
+    }, async manifest => {
+      const catalog = await catalogAt(manifest, signal)
+      const {changed, sources} = await apply(prepared, catalog, manifest?.sources ?? [], signal)
+      if (!changed) return null
       const {text, tags} = buildPostings(catalog)
       const [catalogRef, textIndex, tagIndex] = await Promise.all([
         saveSnapshot('catalog', catalog, signal),
         saveSnapshot('index/text', text, signal),
         saveSnapshot('index/tags', tags, signal),
       ])
-      const libraryReceipts = [...(m?.libraryReceipts ?? []),
-        {operationId:prepared.intent.operationId, fingerprint:prepared.fingerprint, committedRevisionId:revisionId},
-      ].slice(-maxReceipts)
-      const manifest = new Blob([canonical({
-        version:2, revisionId, parentRevisionId:m?.revisionId ?? null, catalog:catalogRef, textIndex, tagIndex,
-        indexVersion:1, tokenizerVersion:1, sources, receipts:m?.receipts ?? [], libraryReceipts,
-      })], {type:'application/json'})
-      assertCondition(manifest.size <= maxManifest, 'storage')
-      const manifestRef = {key:'revisions/' + revisionId + '.json', sha256:await hash(manifest), byteLength:manifest.size}
-      await immutable(manifestRef, manifest, signal)
-      const head = new Blob([canonical({version:1, revisionId, manifest:manifestRef})], {type:'application/json'})
-      checkCancellation(signal)
-      try {
-        await store.write(keyFor('head.json'), head, current.condition, {signal})
-        checkCancellation(signal)
-        return {status:'published', revisionId}
-      } catch (error) {
-        const code = errorCode(error)
-        const status = record(error) ? error.status : undefined
-        if (code === 'denied' || code === 'expired' && status === 401 || code === 'limit' && status === 413) throw error
-        try {
-          const newest = await observe(signal)
-          return receipt(newest.manifest) ?? (code === 'conflict' ? stale() : unknown(failure(error)))
-        } catch (recheck) {
-          return unknown(failure(recheck))
-        }
-      }
-    } catch (error) {
-      const code = failure(error)
-      if (mode === 'recover' && (stage === 'observe' || (stage === 'prepare' && code !== 'invalidPlan'))) return unknown(code)
-      return {status:'failed', code}
-    }
+      return {catalog: catalogRef, textIndex, tagIndex, sources}
+    }, {mode, signal})
   }
 
   return {open, loadIndex, readOriginal, readPreview, publish}

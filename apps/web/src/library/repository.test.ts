@@ -219,26 +219,6 @@ test('keeps the winning publication readable and an independent stale edit can b
   await assert.rejects(right.loadIndex(current, 'tags'), {code:'invalidReference'})
 })
 
-test('reconciles a lost head response after a newer writer has already advanced', async () => {
-  const {store, hooks} = memoryStore()
-  const first = createLibraryRepository(store)
-  const base = await first.open()
-  const intent = {kind:'create-tag', title:'One', operationId:'uncertain', baseToken:base.baseToken} as const
-  let committed: string | null = null
-  hooks.afterWrite = async key => {
-    if (key !== headKey) return
-    delete hooks.afterWrite
-    const other = createLibraryRepository(store)
-    const afterFirst = await other.open()
-    committed = afterFirst.revisionId
-    const advanced = await other.publish({kind:'create-tag', title:'Two', operationId:'other', baseToken:afterFirst.baseToken})
-    assert.equal(advanced.status, 'published')
-    throw storeError('transport')
-  }
-  assert.deepEqual(await first.publish(intent), {status:'published', revisionId:committed})
-  assert.deepEqual((await first.open()).catalog.tags.map(tag => tag.title), ['One', 'Two'])
-})
-
 test('keeps recover-mode ambiguity and a pre-head failure cannot replace the prior valid revision', async () => {
   const {store, hooks} = memoryStore()
   const repo = createLibraryRepository(store)

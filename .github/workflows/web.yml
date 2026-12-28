@@ -5,6 +5,7 @@ on:
     paths:
       - 'apps/web/**'
       - 'apps/flickr-import/**'
+      - 'apps/shared/**'
       - 'docs/mkt/logo/**'
       - '.github/workflows/web.yml'
   push:
@@ -12,6 +13,7 @@ on:
     paths:
       - 'apps/web/**'
       - 'apps/flickr-import/**'
+      - 'apps/shared/**'
       - 'docs/mkt/logo/**'
       - '.github/workflows/web.yml'
 
@@ -36,6 +38,11 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm test
+      - run: npm ci
+        working-directory: apps/flickr-import
+      - name: Verify alternating library writers
+        run: node --test apps/shared/publication/alternating-writers.test.mjs
+        working-directory: .
       - run: npm run build
       - run: npx playwright install --with-deps chromium
       - run: npm run test:browser

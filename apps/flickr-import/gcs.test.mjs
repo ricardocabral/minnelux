@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createGcsStore } from './gcs.mjs'
+import { createFlickrRepository } from './repository.mjs'
 
 test('pins a media fetch to the generation read from object metadata', async () => {
   const requests = []
@@ -38,12 +39,73 @@ test('writes with a generation precondition and surfaces safe HTTP errors', asyn
   )
 })
 
-test('returns null for absent objects and refuses missing write conditions', async () => {
+test('initializes only from confirmed object absence without attempting to list', async () => {
+  let response
+  let requests = []
   const store = createGcsStore('minnelux-test', () => 'fixture-token', {
-    fetch: async () => new Response(null, { status: 404 }),
+    fetch: async (url, options) => {
+      requests.push([url.pathname, options.method])
+      return response
+    },
   })
-  assert.equal(await store.get('library/head.json'), null)
+  const repository = createFlickrRepository(store)
+  const missing = message => Response.json({ error: { code: 404, message } }, {status: 404})
+  response = missing('No such object: minnelux-test/library/head.json')
+  assert.equal((await repository.readFlickrImport('source')).revisionId, null)
+
+  for (const error of [missing('Not Found'), missing('The specified bucket does not exist.'), new Response(null, {status: 404})]) {
+    response = error
+    requests = []
+    await assert.rejects(repository.readFlickrImport('source'), {code: 'storage'})
+    assert.deepEqual(requests, [['/storage/v1/b/minnelux-test/o/library%2Fhead.json', undefined]])
+  }
   await assert.rejects(store.put('library/head.json', new Blob(['{}'])), /precondition/)
+})
+
+test('surfaces disappearance of a pinned head generation as an error', async () => {
+  const store = createGcsStore('minnelux-test', () => 'fixture-token', {
+    fetch: async url => url.searchParams.has('alt')
+      ? Response.json({error: {code: 404, message: 'No such object: minnelux-test/library/head.json'}}, {status: 404})
+      : Response.json({generation: '7', size: '4'}),
+  })
+  await assert.rejects(createFlickrRepository(store).readFlickrImport('source'), {code: 'storage'})
+})
+
+test('rejects zero-equivalent generations before a media read or conditional write', async () => {
+  let requests = 0
+  const store = createGcsStore('minnelux-test', () => 'fixture-token', {
+    fetch: async () => {
+      requests++
+      return Response.json({generation: '00', size: '4'})
+    },
+  })
+  await assert.rejects(store.get('library/head.json'), /object generation/)
+  await assert.rejects(store.put('library/head.json', new Blob(['{}']), {match: '00'}), /precondition/)
+  assert.equal(requests, 1)
+})
+
+test('identifies a confirmed head precondition rejection', async () => {
+  const store = createGcsStore('minnelux-test', () => 'fixture-token', {
+    fetch: async () => Response.json({
+      error: {code: 412, errors: [{reason: 'conditionNotMet'}]},
+    }, {status: 412}),
+  })
+  await assert.rejects(store.put('library/head.json', new Blob(['{}']), {match:'0'}), {status: 412, code: 'conflict'})
+})
+
+test('reports cancellation during token acquisition before dispatching a write', async () => {
+  const controller = new AbortController()
+  const store = createGcsStore('minnelux-test', async () => {
+    await Promise.resolve()
+    controller.abort()
+    return 'fixture-token'
+  }, {
+    fetch: async () => assert.fail('Storage request should not be dispatched'),
+  })
+  await assert.rejects(
+    store.put('library/head.json', new Blob(['{}']), {match: '0', signal: controller.signal}),
+    {code: 'aborted', dispatched: false},
+  )
 })
 
 test('limits the editor token to library objects and replacement of the exact head', async () => {
