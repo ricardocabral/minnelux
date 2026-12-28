@@ -1,5 +1,5 @@
 import type { ObjectStat, ObjectStore } from './contract.ts'
-import { boundedBody, checkCancellation, lengthBound, record, storeError } from './io.ts'
+import { boundedBody, checkCancellation, lengthBound, notDispatched, record, storeError } from './io.ts'
 
 const origin = 'https://storage.googleapis.com'
 const digits = /^\d+$/
@@ -101,10 +101,16 @@ export function createGcsStore(
   }
 
   async function send(url: URL, signal?: AbortSignal, options: RequestInit = {}): Promise<Response> {
-    checkCancellation(signal)
-    const token = await getToken()
-    checkCancellation(signal)
-    if (!token) throw storeError('expired')
+    let token: string
+    try {
+      checkCancellation(signal)
+      const credentials = await getToken()
+      checkCancellation(signal)
+      if (!credentials) throw storeError('expired')
+      token = credentials
+    } catch (error) {
+      throw notDispatched(error)
+    }
     const headers = new Headers(options.headers)
     headers.set('Authorization', 'Bearer ' + token)
     try {

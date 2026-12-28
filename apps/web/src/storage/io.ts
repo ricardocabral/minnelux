@@ -11,6 +11,12 @@ export function checkCancellation(signal?: AbortSignal): void {
   throw storeError('aborted')
 }
 
+export function notDispatched(cause: unknown): Error & {dispatched: false} {
+  const details = record(cause) ? {code: cause.code, status: cause.status} : {}
+  if (cause instanceof Error && cause.name === 'AbortError') details.code = 'aborted'
+  return Object.assign(new Error('Storage request was not sent', {cause}), details, {dispatched: false} as const)
+}
+
 export function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }

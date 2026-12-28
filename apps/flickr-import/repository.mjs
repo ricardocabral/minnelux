@@ -1,14 +1,12 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import { sourceUrl } from './catalog-metadata.mjs';
+import { searchTerms, validatePostings } from '../shared/publication/postings.mjs';
+import { createRevisionPublisher, maxSnapshot, snapshotDescriptor, sourceStateDirectory } from '../shared/publication/revisions.mjs';
 
 // All keys passed to the adapter include the configured prefix. Every reference on disk is relative.
 const HASH = /^[a-f0-9]{64}$/;
 const ID = /^\d+$/;
-const MAX_HEAD = 64 * 1024;
-const MAX_MANIFEST = 4 * 1024 * 1024;
-const MAX_SNAPSHOT = 128 * 1024 * 1024;
-const MAX_RECEIPTS = 64;
 const encoder = new TextEncoder();
 const own = (object, key) => Object.hasOwn(object, key);
 const dict = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -44,11 +42,13 @@ function canonical(value) {
   return JSON.stringify(value);
 }
 function same(a, b) { return a === b || (a !== undefined && b !== undefined && canonical(a) === canonical(b)); }
-async function digest(value) {
+async function digest(value, signal) {
   if (value instanceof Blob && value.size > 4 * 1024 * 1024) {
     const hash = sha256.create();
-    for (let offset = 0; offset < value.size; offset += 1024 * 1024)
+    for (let offset = 0; offset < value.size; offset += 1024 * 1024) {
+      signal?.throwIfAborted();
       hash.update(new Uint8Array(await value.slice(offset,offset + 1024 * 1024).arrayBuffer()));
+    }
     return bytesToHex(hash.digest());
   }
   const bytes = typeof value === 'string' ? encoder.encode(value) : await value.arrayBuffer();
@@ -108,15 +108,15 @@ function streamStagedObject({body,dispose}) {
     },
   });
 }
-async function compressed(value) {
+async function compressed(value, signal) {
   const json = new Blob([canonical(value)]);
-  check(json.size <= MAX_SNAPSHOT);
-  return new Response(json.stream().pipeThrough(new CompressionStream('gzip'))).blob();
+  check(json.size <= maxSnapshot);
+  return boundedBlob(json.stream().pipeThrough(new CompressionStream('gzip')), maxSnapshot, 'invalidPlan', signal);
 }
 async function readJson(blob, gzip = false, signal) {
-  check(blob.size <= MAX_SNAPSHOT, 'corrupt');
+  check(blob.size <= maxSnapshot, 'corrupt');
   try {
-    if (gzip) blob = await boundedBlob(blob.stream().pipeThrough(new DecompressionStream('gzip')), MAX_SNAPSHOT, 'corrupt', signal);
+    if (gzip) blob = await boundedBlob(blob.stream().pipeThrough(new DecompressionStream('gzip')), maxSnapshot, 'corrupt', signal);
     return JSON.parse(await blob.text());
   } catch (error) {
     if (signal?.aborted) fail('aborted');
@@ -172,8 +172,7 @@ function buildPostings(assets) {
   for (const [ordinal, asset] of assets.entries()) {
     const weights = new Map();
     for (const [field, weight] of [[asset.filename,1],[asset.metadata.title,4],[asset.metadata.description,2]]) {
-      const terms = (field ?? '').normalize('NFKD').replace(/\p{M}/gu,'').toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
-      for (const term of new Set(terms)) weights.set(term,(weights.get(term) ?? 0) + weight);
+      for (const term of searchTerms(field ?? '')) weights.set(term,(weights.get(term) ?? 0) + weight);
     }
     for (const [term,weight] of weights) (text[term] ??= []).push(ordinal,weight);
     for (const id of asset.tagIds) (tags[id] ??= []).push(ordinal);
@@ -437,20 +436,16 @@ export function createFlickrRepository(store, {prefix = 'library', uploadConcurr
     }
   }
   async function saveSnapshot(directory, value, signal) {
-    const body = await compressed(value);
+    const body = await compressed(value,signal);
     const sha256 = await digest(body);
     const key = directory + '/' + sha256 + '.json.gz';
     await immutable(key, body.slice(0,body.size,'application/gzip'),sha256,signal);
     return {key,sha256,byteLength:body.size};
   }
-  function verifyDescriptor(ref, expectedKey, maxBytes = MAX_SNAPSHOT) {
-    check(dict(ref) && validHash(ref.sha256) && safeSize(ref.byteLength) &&
-      ref.byteLength <= maxBytes && ref.key === expectedKey, 'corrupt');
-  }
   async function loadJson(ref, gzip, signal) {
     const data = await get(ref.key,signal,ref.byteLength);
     try {
-      check(data && data.body.size === ref.byteLength && await digest(data.body) === ref.sha256,'corrupt');
+      check(data && data.body.size === ref.byteLength && await digest(data.body,signal) === ref.sha256,'corrupt');
       const value = await readJson(data.body,gzip,signal);
       version(value);
       return value;
@@ -458,40 +453,43 @@ export function createFlickrRepository(store, {prefix = 'library', uploadConcurr
       await data?.dispose?.();
     }
   }
-  async function observe(signal) {
-    signal?.throwIfAborted();
-    const current = await get('head.json',signal,MAX_HEAD);
-    if (!current) return {generation:'0', manifest:null};
-    check(current.body.size <= MAX_HEAD,'corrupt');
-    const head = await readJson(current.body,false,signal);
-    version(head);
-    check(/^[0-9a-f-]{36}$/.test(head.revisionId),'corrupt');
-    verifyDescriptor(head.manifest,'revisions/' + head.revisionId + '.json',MAX_MANIFEST);
-    const manifest = await loadJson(head.manifest,false,signal);
-    check(manifest.revisionId === head.revisionId && Array.isArray(manifest.sources) &&
-      Array.isArray(manifest.receipts) && manifest.receipts.length <= MAX_RECEIPTS,'corrupt');
-    for (const [field,dir] of [['catalog','catalog'],['textIndex','index/text'],['tagIndex','index/tags']]) {
-      const ref = manifest[field];
-      verifyDescriptor(ref,dir + '/' + ref?.sha256 + '.json.gz');
-    }
-    const sources = new Set(), accounts = new Set();
-    for (const row of manifest.sources) {
-      const b = row?.binding;
-      check(binding(b,b?.sourceKey) && !sources.has(b.sourceKey),'corrupt');
-      sources.add(b.sourceKey);
-      if (b.flickrAccountId) {
-        check(!accounts.has(b.flickrAccountId),'corrupt');
-        accounts.add(b.flickrAccountId);
+
+  const publication = createRevisionPublisher({
+    async readHead(key, maxBytes, signal) {
+      const data = await get(key,signal,maxBytes);
+      if (data === null) return null;
+      try {
+        check(data.body.size <= maxBytes, 'corrupt');
+        return {body: new Uint8Array(await data.body.arrayBuffer()), token: data.generation};
+      } finally {
+        await data.dispose?.();
       }
-      verifyDescriptor(row.state,sourceDirectory(b.sourceKey) + '/state/' + row.state?.sha256 + '.json.gz');
-    }
-    for (const r of manifest.receipts)
-      check(dict(r) && sources.has(r.sourceKey) && nonempty(r.operationId) && validHash(r.fingerprint) && nonempty(r.committedRevisionId),'corrupt');
-    return {generation:current.generation,manifest};
-  }
-  const tokenFor = (observed, key) => digest(canonical([store.libraryId ?? '',prefix,key,observed.generation,observed.manifest?.revisionId ?? null]));
-  async function materialize(observed,key,signal) {
-    const m = observed.manifest;
+    },
+    async readManifest(ref, signal) {
+      const data = await get(ref.key,signal,ref.byteLength);
+      check(data, 'corrupt');
+      try {
+        check(data.body.size === ref.byteLength, 'corrupt');
+        return data.dispose ? new Blob([await data.body.arrayBuffer()]) : data.body;
+      } finally {
+        await data.dispose?.();
+      }
+    },
+    stageManifest: (ref, body, signal) => immutable(ref.key,body,ref.sha256,signal),
+    writeHead: (key, body, condition, signal) =>
+      put(key,body,condition.kind === 'match' ? condition.token : '0',signal),
+    headWriteFailure(error) {
+      if (error?.code === 'conflict') return 'conflict';
+      if (error?.dispatched === false || [400,401,403,404,413,422].includes(error?.status)) return 'rejected';
+      return 'unknown';
+    },
+    failure: errorCode,
+    manifestLimitFailure: 'invalidPlan',
+  }, digest);
+  const tokenFor = ({condition,manifest}, key) => digest(canonical([
+    store.libraryId ?? '',prefix,key,condition.kind === 'match' ? condition.token : '0',manifest?.revisionId ?? null,
+  ]));
+  async function materialize(m,key,signal) {
     const row = m?.sources.find(s => s.binding.sourceKey === key);
     const [catalog,source] = await Promise.all([
       m ? loadJson(m.catalog,true,signal) : {version:1,assets:[],tags:[]},
@@ -514,9 +512,9 @@ export function createFlickrRepository(store, {prefix = 'library', uploadConcurr
   async function readFlickrImport(key, signal) {
     try {
       check(nonempty(key) && key.length <= 200,'invalidPlan');
-      const observed = await observe(signal);
+      const observed = await publication.observe(signal);
       const baseToken = await tokenFor(observed,key);
-      const {source,assets,tags,refs} = await materialize(observed,key,signal);
+      const {source,assets,tags,refs} = await materialize(observed.manifest,key,signal);
       pinned.set(baseToken,{key,refs});
       return {version:1,sourceKey:key,revisionId:observed.manifest?.revisionId ?? null,baseToken,source,assets,tags,
         receipts:observed.manifest?.receipts.filter(r => r.sourceKey === key) ?? []};
@@ -538,7 +536,7 @@ export function createFlickrRepository(store, {prefix = 'library', uploadConcurr
   }
   async function listFlickrSources(signal) {
     try {
-      const {manifest} = await observe(signal);
+      const {manifest} = await publication.observe(signal);
       return manifest?.sources.map(row => row.binding) ?? [];
     } catch (error) { fail(errorCode(error)); }
   }
@@ -570,45 +568,11 @@ export function createFlickrRepository(store, {prefix = 'library', uploadConcurr
       await staged?.dispose();
     }
   }
-  async function publishFlickrImport(input,{mode='publish',signal,onProgress} = {}) {
-    const unknown = code => ({status:'outcomeUnknown',operationId:input.operationId,...(code ? {code} : {})});
-    const stale = () => mode === 'recover' ? unknown() : {status:'stale'};
-    let stage = 'validate';
+  async function prepareImport(plan, uploads, manifest, base) {
     try {
-      check(dict(input) && input.version === 1 && nonempty(input.sourceKey) && input.sourceKey.length <= 200 &&
-        nonempty(input.baseToken) && nonempty(input.operationId) && ['recover','publish'].includes(mode));
-      check([input.assets,input.tags,input.uploads].every(Array.isArray));
-      const {uploads:inputs,...intent} = input;
-      const plan = structuredClone(intent);
-      const uploads = inputs.map(u => {
-        check(descriptor(u) && nonempty(u.uploadId) && typeof u.openBytes === 'function');
-        return {...u};
-      });
-      const fingerprint = await digest(canonical({...plan,uploads:uploads.map(({openBytes,...descriptor}) => descriptor)}));
-      const receipt = manifest => {
-        const r = manifest?.receipts.find(r => r.sourceKey === plan.sourceKey && r.operationId === plan.operationId);
-        if (!r) return null;
-        if (r.fingerprint !== fingerprint) return {status:'failed',code:'invalidPlan'};
-        return {status:'published',revisionId:r.committedRevisionId};
-      };
-      stage = 'observe';
-      const observed = await observe(signal);
-      const m = observed.manifest;
-      const seen = receipt(m);
-      if (seen) return seen;
-      if (await tokenFor(observed,plan.sourceKey) !== plan.baseToken) return stale();
-      stage = 'prepare';
-      const unchanged = {status:'unchanged',revisionId:m?.revisionId ?? null};
-      if (plan.source === null) {
-        check(!plan.assets.length && !plan.tags.length && !uploads.length);
-        return unchanged;
-      }
-      stage = 'read';
-      const base = await materialize(observed,plan.sourceKey,signal);
-      stage = 'prepare';
       validateSource(plan.source,plan.sourceKey);
       const account = plan.source.binding.flickrAccountId;
-      if (account) check(!m?.sources.some(row => row.binding.sourceKey !== plan.sourceKey && row.binding.flickrAccountId === account));
+      if (account) check(!manifest?.sources.some(row => row.binding.sourceKey !== plan.sourceKey && row.binding.flickrAccountId === account));
       const byUpload = new Map(), used = new Set();
       for (const {uploadId,kind,mimeType,byteLength,sha256} of uploads) {
         check(!byUpload.has(uploadId));
@@ -644,6 +608,74 @@ export function createFlickrRepository(store, {prefix = 'library', uploadConcurr
       check(used.size === uploads.length);
       protectSource(plan.source,base.source);
       const catalog = await mergeCatalog(plan.source,plan.assets,plan.tags,base.catalog,base.source);
+      return {catalog, byUpload, rawIds};
+    } catch (error) {
+      if (error instanceof TypeError) fail('invalidPlan');
+      throw error;
+    }
+  }
+
+  async function reusableIndex(kind, input, catalog, signal) {
+    try {
+      const ref = snapshotDescriptor(input,'index/' + kind);
+      if (validatePostings(kind,await loadJson(ref,true,signal),catalog)) return ref;
+    } catch (error) {
+      if (!['corrupt','integrity','unsupportedVersion'].includes(errorCode(error))) throw error;
+    }
+    return null;
+  }
+
+  async function stageRevision(plan, manifest, base, catalog, signal) {
+    const catalogChanged = !manifest || !same(catalog,base.catalog);
+    const verifyIndexes = !catalogChanged && manifest.indexVersion === 1 && manifest.tokenizerVersion === 1;
+    // Validate one expanded snapshot at a time to bound memory on source-only imports.
+    const text = verifyIndexes ? await reusableIndex('text',manifest.textIndex,catalog,signal) : null;
+    const tags = verifyIndexes ? await reusableIndex('tags',manifest.tagIndex,catalog,signal) : null;
+    const indexes = text && tags ? null : buildPostings(catalog.assets);
+    // A damaged object can still occupy the content key for the correct postings.
+    const repair = !catalogChanged && (!text || !tags) ? {repairId:crypto.randomUUID()} : {};
+    const [catalogRef,textIndex,tagIndex,state] = await Promise.all([
+      catalogChanged ? saveSnapshot('catalog',catalog,signal) : manifest.catalog,
+      text ?? saveSnapshot('index/text',{version:1,postings:indexes.text,...repair},signal),
+      tags ?? saveSnapshot('index/tags',{version:1,postings:indexes.tags,...repair},signal),
+      saveSnapshot(sourceStateDirectory(plan.sourceKey),plan.source,signal),
+    ]);
+    const sources = (manifest?.sources ?? []).filter(s => s.binding.sourceKey !== plan.sourceKey);
+    sources.push({binding:plan.source.binding,state});
+    return {catalog:catalogRef,textIndex,tagIndex,sources};
+  }
+
+  async function publishFlickrImport(input,{mode='publish',signal,onProgress} = {}) {
+    let plan, uploads, fingerprint;
+    try {
+      check(dict(input) && input.version === 1 && nonempty(input.sourceKey) && input.sourceKey.length <= 200 &&
+        nonempty(input.baseToken) && nonempty(input.operationId) && ['recover','publish'].includes(mode));
+      check([input.assets,input.tags,input.uploads].every(Array.isArray));
+      const {uploads:inputs,...intent} = input;
+      plan = structuredClone(intent);
+      uploads = inputs.map(u => {
+        check(descriptor(u) && nonempty(u.uploadId) && typeof u.openBytes === 'function');
+        return {...u};
+      });
+      fingerprint = await digest(canonical({...plan,uploads:uploads.map(({openBytes,...descriptor}) => descriptor)}));
+    } catch {
+      return {status:'failed',code:'invalidPlan'};
+    }
+
+    return publication.publish({
+      sourceKey: plan.sourceKey,
+      operationId: plan.operationId,
+      fingerprint,
+      async matchesBase(observed) {
+        return await tokenFor(observed,plan.sourceKey) === plan.baseToken;
+      },
+    }, async manifest => {
+      if (plan.source === null) {
+        check(!plan.assets.length && !plan.tags.length && !uploads.length);
+        return null;
+      }
+      const base = await materialize(manifest,plan.sourceKey,signal);
+      const {catalog, byUpload, rawIds} = await prepareImport(plan,uploads,manifest,base);
       // Pool sizes bound memory while allowing small sidecars to overlap cloud round trips.
       let completed = 0;
       const uploadOne = async u => {
@@ -652,50 +684,13 @@ export function createFlickrRepository(store, {prefix = 'library', uploadConcurr
         onProgress?.({phase:'uploading',completed,total:uploads.length});
       };
       const MiB = 1024 * 1024;
-      stage = 'store';
       const parallel = Math.min(64, Math.max(1, Math.trunc(uploadConcurrency) || 16));
       await mapBounded(uploads.filter(u => u.byteLength <= MiB),uploadOne,parallel);
       await mapBounded(uploads.filter(u => u.byteLength > MiB && u.byteLength <= 16 * MiB),uploadOne,4);
       await mapBounded(uploads.filter(u => u.byteLength > 16 * MiB),uploadOne,1);
-      if (same(plan.source,base.source) && same(catalog,base.catalog)) return unchanged;
-      const revisionId = crypto.randomUUID();
-      const catalogChanged = !m || !same(catalog,base.catalog);
-      const indexes = catalogChanged ? buildPostings(catalog.assets) : null;
-      const [catalogRef,textIndex,tagIndex,state] = await Promise.all([
-        catalogChanged ? saveSnapshot('catalog',catalog,signal) : m.catalog,
-        catalogChanged ? saveSnapshot('index/text',{version:1,postings:indexes.text},signal) : m.textIndex,
-        catalogChanged ? saveSnapshot('index/tags',{version:1,postings:indexes.tags},signal) : m.tagIndex,
-        saveSnapshot(sourceDirectory(plan.sourceKey) + '/state',plan.source,signal),
-      ]);
-      const sources = (m?.sources ?? []).filter(s => s.binding.sourceKey !== plan.sourceKey);
-      sources.push({binding:plan.source.binding,state});
-      const receipts = [...(m?.receipts ?? []),{sourceKey:plan.sourceKey,operationId:plan.operationId,fingerprint,committedRevisionId:revisionId}].slice(-MAX_RECEIPTS);
-      const manifest = {version:1,revisionId,parentRevisionId:m?.revisionId ?? null,catalog:catalogRef,textIndex,tagIndex,indexVersion:1,tokenizerVersion:1,sources,receipts};
-      const body = new Blob([canonical(manifest)],{type:'application/json'});
-      check(body.size <= MAX_MANIFEST);
-      const manifestRef = {key:'revisions/' + revisionId + '.json',sha256:await digest(body),byteLength:body.size};
-      await immutable(manifestRef.key,body,manifestRef.sha256,signal);
-      signal?.throwIfAborted();
-      const head = new Blob([canonical({version:1,revisionId,manifest:manifestRef})],{type:'application/json'});
-      try {
-        await put('head.json',head,observed.generation,signal);
-        return {status:'published',revisionId};
-      } catch (error) {
-        if ([400,401,403,404,413,422].includes(error.status)) throw error;
-        try {
-          const latest = await observe(signal);
-          const resolved = receipt(latest.manifest);
-          if (resolved) return resolved;
-          return error.status === 412 ? stale() : unknown(errorCode(error));
-        } catch (recheck) {
-          return unknown(errorCode(recheck));
-        }
-      }
-    } catch (error) {
-      const malformed = stage === 'validate' || (stage === 'prepare' && error instanceof TypeError);
-      const code = malformed ? 'invalidPlan' : errorCode(error);
-      return mode === 'recover' && stage === 'observe' ? unknown(code) : {status:'failed',code};
-    }
+      if (same(plan.source,base.source) && same(catalog,base.catalog)) return null;
+      return stageRevision(plan,manifest,base,catalog,signal);
+    }, {mode,signal});
   }
   return {listFlickrSources,readFlickrImport,openImportObject,publishFlickrImport};
 }

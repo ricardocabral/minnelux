@@ -37,10 +37,10 @@ Keep buckets private and secrets out of chat, logs, and builds. Confirm the
 target and the user's authorization before provisioning cloud resources,
 changing access policies, deploying, or publishing library changes.
 
-The web client reads v1 and v2 and publishes v2. The standalone Flickr
-importer reads and publishes v1. Browse a shared v1 library in **Read only**
-mode to keep it usable by the importer. Use a separate bucket or prefix for
-web-client write checks, and publish synthetic data only when authorized.
+The web client and Flickr importer read v1 and v2 and publish v2. They
+can publish at the same GCS bucket and prefix. Upgrade a v1-only importer
+before using it with a v2 library. Run write checks with synthetic data in
+a dedicated authorized test library.
 [Library compatibility](../../../docs/prod/library-compatibility.md)
 
 For code changes, preserve original bytes and the conditional library head

@@ -6,6 +6,12 @@ Follow the [web client setup](apps/web/README.md#run-locally) or the [importer s
 
 Use synthetic media and metadata in tests and examples. Run `gitleaks git --redact .` with Gitleaks installed before sharing commits.
 
+## Revision compatibility
+
+Keep the shipped [Flickr v1 fixture](apps/web/src/library/fixtures/flickr-v1.json) frozen. To reproduce it, use a scratch checkout of commit `2aa2c35f343875f38a7997cbd787bf678356e26d`, install the Flickr importer dependencies with `npm ci`, and run `node apps/web/src/library/fixtures/generate-flickr-v1.mjs` from that checkout's root. Current writers publish v2.
+
+For publication changes, install dependencies in `apps/web` and `apps/flickr-import` with `npm ci` and run `node --test apps/shared/publication/alternating-writers.test.mjs` from the repository root with Node.js 24 or later. The test starts on the v1 fixture, alternates writers, and checks receipt recovery and a fresh reopen against a synthetic conditional store.
+
 ## Frontend security
 
 - Keep live credentials out of source, build configuration, and logs. Keep credentials in memory by default. With **Remember login** enabled, the web client may save one short-lived Google Cloud Storage access token and its connection in IndexedDB. Request the narrowest provider scopes and permissions needed. [Browser storage contract](docs/dev/web-client/SPEC.md#session-and-worker-messages)

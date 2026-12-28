@@ -40,7 +40,7 @@ interface ObjectStore {
 
 ## Library format and publication
 
-Read v1 as emitted by the Flickr importer. Emit a v2 manifest on new publications so general operation receipts have an explicit format. Keep compatible head, catalog, and posting encodings at v1. The repository owns serialization and validates references before issuing requests.
+The web client and both Flickr importer entry points share bounded head observation, manifest encoding, and conditional publication. They read v1 and v2 manifests and publish v2. The head, catalog, and postings retain their independent v1 encodings. Each repository validates its own catalog and source changes before staging references for the shared publisher. [Shared publisher](../../../apps/shared/publication/revisions.mjs)
 
 | Object | Format and rule |
 | --- | --- |
@@ -75,11 +75,11 @@ Each `LibraryIntent` includes `baseToken` and `operationId`. The first slice nee
 The repository publishes ordinary edits and Flickr plans through one sequence.
 
 1. Reobserve the head, check the operation receipt first, then check the base. Use one operation ID per confirmed intent. Fingerprint the canonical intent, including base and upload descriptors. A retained operation ID with a different fingerprint is invalid.
-2. Create immutable media and source objects as needed, then write the catalog, both indexes, and manifest. Reuse existing objects only after verifying their size and digest. Reuse an index only if its data and catalog ordinal mapping still agree. Keep Flickr source state and receipts on unrelated edits.
+2. Create immutable media and source objects as needed, then write the catalog, both indexes, and manifest. Reuse existing objects only after verifying their size and digest. Reuse an index only after validating its version, descriptor, bytes, and posting ordinals against the unchanged catalog. When a source-only Flickr publication finds an unusable index, build a fresh snapshot from the catalog. Keep Flickr source state and receipts on unrelated edits.
 3. Conditionally advance the head from the observed token or confirmed absence. A reader sees one complete revision. A confirmed stale writer reloads and reapplies independent edits against a new base. A conflicting modification to the same field or tag membership requires the owner's decision.
 4. Reconcile an interrupted head update by rereading the head and checking the same operation ID and fingerprint. A matching receipt proves publication even if the head advanced. If the old base still matches, the same intent can retry with the same ID. If the head advanced and the receipt is missing or unreadable, report `outcomeUnknown` and preserve that uncertainty. Keep the Flickr contract's `published | unchanged | stale | failed | outcomeUnknown` outcomes.
 
-Preserve the legacy source-scoped `receipts` array. Store library edits and repair receipts in v2 `libraryReceipts` with `{operationId, fingerprint, committedRevisionId}`, capped at 64 using the same retention rule as Flickr receipts. All writers in the integrated app carry both arrays forward. Treat the array as empty when reading v1. A successful conditional write appends v2 without converting or replacing prior immutable v1 objects. Integrate the Flickr writer before concurrent use with v2. The prototype expects a v1 manifest and cannot open v2 by itself. Published objects remain available, with cleanup and backup recovery handled outside app credentials. [Flickr retry contract](../flickr-import/REPOSITORY-CONTRACT.md#publication-and-retry-behavior)
+Preserve the legacy source-scoped `receipts` array. Store library edits and repair receipts in v2 `libraryReceipts` with `{operationId, fingerprint, committedRevisionId}`, capped at 64 using the same retention rule as Flickr receipts. Both the web client and Flickr importer carry both arrays forward. Treat `libraryReceipts` as empty when reading v1. A successful conditional write appends v2 and retains the prior immutable v1 objects. Upgrade older v1-only importer releases before using them with a v2 library. Published objects remain available, with cleanup and backup recovery handled outside app credentials. [Flickr retry contract](../flickr-import/REPOSITORY-CONTRACT.md#publication-and-retry-behavior)
 
 ### Optional photo and album fields in Catalog v1
 

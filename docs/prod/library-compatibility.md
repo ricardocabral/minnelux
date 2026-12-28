@@ -6,10 +6,10 @@
 | --- | --- | --- | --- |
 | Web client | Google Cloud Storage with Google sign-in | v1 and v2 | v2 |
 | Web client | Amazon S3 with Cognito sign-in | v1 and v2 | v2 |
-| Flickr importer in the browser | Google Cloud Storage with Google sign-in | v1 | v1 |
-| Flickr importer CLI | Google Cloud Storage with Google Cloud CLI credentials | v1 | v1 |
+| Flickr importer in the browser | Google Cloud Storage with Google sign-in | v1 and v2 | v2 |
+| Flickr importer CLI | Google Cloud Storage with Google Cloud CLI credentials | v1 and v2 | v2 |
 
-The web client can browse a Flickr library at the same bucket and prefix. Choose **Read only** to keep that library available to the importer. The next publication from the web client writes a v2 manifest. Use a separate bucket or prefix for web client writes if you plan to keep adding Flickr exports with the standalone importer.
+The web client and current Flickr importer can both update the same private GCS library. The first successful publication against a v1 library appends a v2 revision. Both writers retain the recent web and Flickr operation receipts, imported metadata, and owner overrides. If a library points to a v2 manifest, use a current Flickr importer in the browser or on the command line. Older v1-only releases require an upgrade to open that library.
 
 The web viewer displays saved previews and details for imported videos. To retrieve a video file, use **Download original** in the Flickr importer.
 

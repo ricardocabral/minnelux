@@ -13,7 +13,7 @@ probe_ref=4d913e3792234c1a15d4752998ca038283e35f03
 stage=$(mktemp -d)
 mkdir -p "$stage/public"
 
-git archive "$release_ref" apps/flickr-import apps/web docs/mkt/logo deploy/firebase.json |
+git archive "$release_ref" apps/flickr-import apps/web apps/shared docs/mkt/logo deploy/firebase.json |
   tar -xf - -C "$stage"
 git archive "$probe_ref" spikes/gcs/public |
   tar -xf - -C "$stage/public" --strip-components=3

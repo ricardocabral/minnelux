@@ -32,7 +32,7 @@ test('publishes an export one ZIP at a time and restarts from saved parts', asyn
     async get(key) { return objects.get(key) ?? null },
     async put(key, body, { match }) {
       if (match !== (objects.get(key)?.generation ?? '0')) {
-        throw Object.assign(new Error('precondition'), { status: 412 })
+        throw Object.assign(new Error('precondition'), { status: 412, code: 'conflict' })
       }
       const generation = String(++writes)
       objects.set(key, { generation, body: new Blob([await body.arrayBuffer()], { type: body.type }) })

@@ -2,7 +2,7 @@ const resumableChunkBytes = 8 * 1024 ** 2
 const largeObjectBytes = 2 * resumableChunkBytes
 const maxObjectBytes = 1024 ** 3
 const storageOrigin = 'https://storage.googleapis.com'
-const generationPattern = /^\d+$/
+const generationPattern = /^[1-9]\d*$/
 const bucketPattern = /^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$/
 
 export function createGcsStore(bucket, getToken, { fetch: request = globalThis.fetch, resumable = false } = {}) {
@@ -13,9 +13,19 @@ export function createGcsStore(bucket, getToken, { fetch: request = globalThis.f
   const encodedBucket = encodeURIComponent(bucket)
 
   async function send(url, options, signal) {
-    signal?.throwIfAborted()
-    const token = await getToken(signal)
-    if (!token) throw Object.assign(new Error('Sign in to Cloud Storage'), { status: 401 })
+    let token
+    try {
+      signal?.throwIfAborted()
+      token = await getToken(signal)
+      signal?.throwIfAborted()
+      if (!token) throw Object.assign(new Error('Sign in to Cloud Storage'), { status: 401 })
+    } catch (error) {
+      const cancelled = signal?.aborted || error?.name === 'AbortError'
+      const code = cancelled && error?.code !== 'expired' ? 'aborted' : error?.code
+      throw Object.assign(new Error('Cloud Storage request was not sent', {cause: error}), {
+        dispatched: false, status: error?.status, code,
+      })
+    }
     const headers = new Headers(options.headers)
     headers.set('Authorization', `Bearer ${token}`)
     return request(url, {
@@ -36,7 +46,10 @@ export function createGcsStore(bucket, getToken, { fetch: request = globalThis.f
       const url = new URL(`/storage/v1/b/${encodedBucket}/o/${encodeURIComponent(key)}`, storageOrigin)
       url.searchParams.set('fields', 'generation,size')
       const metadata = await send(url, {}, signal)
-      if (metadata.status === 404) return null
+      if (metadata.status === 404) {
+        const detail = await errorDetail(metadata, signal)
+        if (detail?.message === 'No such object: ' + bucket + '/' + key) return null
+      }
       const { generation, size } = await checkedJson(metadata)
       requireGeneration(generation)
       const expectedSize = Number(size)
@@ -67,7 +80,7 @@ export function createGcsStore(bucket, getToken, { fetch: request = globalThis.f
     },
 
     async put(key, body, { match, signal } = {}) {
-      if (typeof match !== 'string' || !generationPattern.test(match)) {
+      if (typeof match !== 'string' || (match !== '0' && !generationPattern.test(match))) {
         throw new TypeError('Cloud Storage writes require a generation precondition')
       }
       const url = new URL(`/upload/storage/v1/b/${encodedBucket}/o`, storageOrigin)
@@ -110,6 +123,12 @@ export function createGcsStore(bucket, getToken, { fetch: request = globalThis.f
         body: envelope,
         headers: { 'Content-Type': type },
       }, signal)
+      if (response.status === 412) {
+        const detail = await errorDetail(response, signal)
+        if (Array.isArray(detail?.errors) && detail.errors.some(item => item?.reason === 'conditionNotMet')) {
+          throw Object.assign(new Error('Cloud Storage returned HTTP 412'), { status: 412, code: 'conflict' })
+        }
+      }
       const { generation } = await checkedJson(response)
       requireGeneration(generation)
       return { generation }
@@ -174,6 +193,25 @@ function corruptSize(message) {
 function requireGeneration(generation) {
   if (typeof generation !== 'string' || !generationPattern.test(generation)) {
     throw new Error('Cloud Storage did not return an object generation')
+  }
+}
+
+async function errorDetail(response, signal) {
+  if (!response.body) return undefined
+  let size = 0
+  try {
+    const body = response.body.pipeThrough(new TransformStream({
+      transform(chunk, controller) {
+        size += chunk.byteLength
+        if (size > 64 * 1024) throw new Error('Cloud Storage error exceeds the read limit')
+        controller.enqueue(chunk)
+      },
+    }), {signal})
+    const { error } = await new Response(body).json()
+    return error?.code === response.status ? error : undefined
+  } catch {
+    signal?.throwIfAborted()
+    return undefined
   }
 }
 

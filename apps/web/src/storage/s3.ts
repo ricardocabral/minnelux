@@ -3,7 +3,7 @@ import {
 } from '@aws-sdk/client-s3'
 import type { GetObjectCommandOutput, S3ClientConfig } from '@aws-sdk/client-s3'
 import type { ObjectStore, StoreErrorCode } from './contract.ts'
-import { checkCancellation, lengthBound, record, storeError } from './io.ts'
+import { checkCancellation, lengthBound, notDispatched, record, storeError } from './io.ts'
 
 export type S3Credentials = { accessKeyId: string; secretAccessKey: string; sessionToken: string }
 
@@ -140,7 +140,12 @@ export function createS3Store(
     signal?: AbortSignal,
     operation?: 'stat' | 'write',
   ): Promise<T> {
-    const client = activeClient(signal)
+    let client: S3Client
+    try {
+      client = activeClient(signal)
+    } catch (error) {
+      throw notDispatched(error)
+    }
     try {
       return await dispatch(client)
     } catch (error) {
