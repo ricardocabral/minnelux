@@ -3,7 +3,7 @@ import type { AuthorizedLibrarySource } from '../library/worker-contract.ts'
 import { record } from './io.ts'
 
 type GoogleSource = Extract<AuthorizedLibrarySource, { kind: 'gcs' }>
-type RememberedLogin = { id: string; source: GoogleSource }
+export type RememberedLogin = { id: string; source: GoogleSource }
 const loginKey = 'google'
 
 function openDatabase(): Promise<IDBDatabase> {
@@ -23,17 +23,36 @@ function openDatabase(): Promise<IDBDatabase> {
   })
 }
 
-async function updateLogin(update: (value: unknown, store: IDBObjectStore) => RememberedLogin | void) {
+async function updateLogin(update: (value: unknown, store: IDBObjectStore) => RememberedLogin | void, signal?: AbortSignal) {
+  signal?.throwIfAborted()
   const database = await openDatabase()
   try {
+    signal?.throwIfAborted()
     return await new Promise<RememberedLogin | void>((resolve, reject) => {
       const transaction = database.transaction('logins', 'readwrite')
       const store = transaction.objectStore('logins')
       let result: RememberedLogin | void
-      transaction.oncomplete = () => resolve(result)
-      transaction.onabort = () => reject(transaction.error ?? new Error('Browser storage transaction aborted'))
+      function abort() {
+        try {
+          transaction.abort()
+        } catch (error) {
+          // A committing transaction must report completion so its ID can be removed.
+          if (!(error instanceof DOMException && error.name === 'InvalidStateError')) throw error
+        }
+      }
+      transaction.oncomplete = () => {
+        signal?.removeEventListener('abort', abort)
+        resolve(result)
+      }
+      transaction.onabort = () => {
+        signal?.removeEventListener('abort', abort)
+        reject(signal?.aborted ? signal.reason : transaction.error ?? new Error('Browser storage transaction aborted'))
+      }
       const request = store.get(loginKey)
-      request.onsuccess = () => { result = update(request.result, store) }
+      request.onsuccess = () => {
+        if (!signal?.aborted) result = update(request.result, store)
+      }
+      signal?.addEventListener('abort', abort, { once: true })
     })
   } finally {
     database.close()
@@ -49,9 +68,9 @@ function isValidLogin(value: unknown): value is RememberedLogin {
     expiresAt > Date.now() && expiresAt <= Date.now() + 86_400_000
 }
 
-export async function rememberGoogleLogin(source: GoogleSource): Promise<string> {
+export async function rememberGoogleLogin(source: GoogleSource, signal: AbortSignal): Promise<string> {
   const id = crypto.randomUUID()
-  await updateLogin((_, store) => { store.put({ id, source } satisfies RememberedLogin, loginKey) })
+  await updateLogin((_, store) => { store.put({ id, source } satisfies RememberedLogin, loginKey) }, signal)
   return id
 }
 
