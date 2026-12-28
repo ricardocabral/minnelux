@@ -27,22 +27,22 @@ export interface LibraryClient {
   open(signal?: AbortSignal): Promise<LibraryOverview>
   query(query: Query, signal?: AbortSignal): Promise<ResultHandle>
   readRange(handle: string, offset: number, limit: number, signal?: AbortSignal): Promise<AssetRow[]>
-  readAsset(handle: string, assetId: string, signal?: AbortSignal): Promise<AssetV1>
-  readOriginal(handle: string, assetId: string, signal?: AbortSignal): Promise<Blob>
+  readAsset(handle: string, position: number, signal?: AbortSignal): Promise<AssetV1>
+  readOriginal(handle: string, position: number, signal?: AbortSignal): Promise<Blob>
   readPreview(assetId: string, signal?: AbortSignal): Promise<Blob | undefined>
   readAlbumCover(tagId: string, signal?: AbortSignal): Promise<Blob | undefined>
   release(handle: string): Promise<void>
   publish(intent: LibraryIntent, options?: PublishOptions): Promise<PublishResult>
 }
 
-export const libraryProtocolVersion = 1
+export const libraryProtocolVersion = 2
 
 export type LibraryRequests = {
   open: { input: null; output: LibraryOverview }
   query: { input: Query; output: ResultHandle }
   readRange: { input: { handle: string; offset: number; limit: number }; output: AssetRow[] }
-  readAsset: { input: { handle: string; assetId: string }; output: AssetV1 }
-  readOriginal: { input: { handle: string; assetId: string }; output: Blob }
+  readAsset: { input: { handle: string; position: number }; output: AssetV1 }
+  readOriginal: { input: { handle: string; position: number }; output: Blob }
   readPreview: { input: { assetId: string }; output: Blob | undefined }
   readAlbumCover: { input: { tagId: string }; output: Blob | undefined }
   release: { input: { handle: string }; output: void }

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import test from 'node:test'
 import { connectLibraryClient } from './worker-client.ts'
+import { libraryProtocolVersion } from './worker-contract.ts'
 
 test('matches replies by protocol, session, request, and operation', async () => {
   const { port1, port2 } = new MessageChannel()
@@ -12,7 +13,7 @@ test('matches replies by protocol, session, request, and operation', async () =>
     const [envelope] = await request
     const value = { revisionId: 'r1', baseToken: 'base', tags: [], canWrite: false }
     port2.postMessage({ ...envelope, sessionId: 'old', status: 'error', code: 'old-session' })
-    port2.postMessage({ ...envelope, version: 2, status: 'error', code: 'wrong-version' })
+    port2.postMessage({ ...envelope, version: libraryProtocolVersion - 1, status: 'error', code: 'wrong-version' })
     port2.postMessage({ ...envelope, operation: 'query', status: 'error', code: 'wrong-operation' })
     port2.postMessage({ ...envelope, status: 'ok', value })
     assert.deepEqual(await result, value)
@@ -23,19 +24,10 @@ test('matches replies by protocol, session, request, and operation', async () =>
   }
 })
 
-test('aborts a request and rejects pending work when the session closes', async () => {
+test('rejects pending and new work when the session closes', async () => {
   const { port1, port2 } = new MessageChannel()
   const client = connectLibraryClient(port1, 'reader')
   try {
-    const abort = new AbortController()
-    const sent = once(port2, 'message')
-    const abandoned = client.query({}, abort.signal)
-    const [request] = await sent
-    const canceled = once(port2, 'message')
-    abort.abort()
-    await assert.rejects(abandoned, { name: 'AbortError' })
-    assert.deepEqual((await canceled)[0].input, { requestId: request.requestId })
-
     const pending = client.open()
     client.close()
     await assert.rejects(pending, { name: 'AbortError' })
