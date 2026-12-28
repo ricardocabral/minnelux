@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
 import { setImmediate } from 'node:timers/promises'
-import type { LibraryRequest, WorkerStart } from '../library/worker-contract.ts'
+import { libraryProtocolVersion, type LibraryRequest, type WorkerStart } from '../library/worker-contract.ts'
 import type { ConnectionSettings } from '../storage/connection.ts'
 import type { RememberedLogin } from '../storage/remembered-google-login.ts'
 import { createConnectionController } from './controller.ts'
@@ -131,7 +131,7 @@ test('a canceled pending save aborts before it can replace a memory-only session
   assert.equal(storage.current, undefined)
   assert.equal(savedLogin.forget.mock.callCount(), 0)
   assert.deepEqual(workers[0].messages[0], {
-    kind: 'start', version: 1, sessionId: binding().id, source: source('newer'),
+    kind: 'start', version: libraryProtocolVersion, sessionId: binding().id, source: source('newer'),
   })
   assert.equal(workers.length, 1)
 })
