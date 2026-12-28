@@ -1,6 +1,6 @@
-import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Navigate, useLocation } from 'react-router'
-import type { LibraryClient, LibraryOverview } from '../library/worker-contract.ts'
+import { type FormEvent, type MouseEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Navigate, useLocation, useNavigate } from 'react-router'
+import type { AssetRow, LibraryClient } from '../library/worker-contract.ts'
 import type { Query } from '../search/contract.ts'
 import type { ConnectionSettings } from '../storage/connection.ts'
 import {
@@ -9,7 +9,8 @@ import {
 } from './Gallery.tsx'
 import { ImportPhoto, type PhotoIntent } from './ImportPhoto.tsx'
 import { Brand, Icon, Sheet, libraryError } from './components.tsx'
-import { viewerRoute } from './Viewer.tsx'
+import { useBrowse } from './useBrowse.ts'
+import { Viewer, viewerRoute } from './Viewer.tsx'
 import './styles.css'
 
 type AppProps = {
@@ -145,9 +146,8 @@ function ConnectedLibrary({ client, isFixture, connectionNotice, onDisconnect }:
   connectionNotice?: string
   onDisconnect?: () => void
 }) {
-  const { pathname } = useLocation()
-  const [generation, setGeneration] = useState(0)
-  const [opening, setOpening] = useState<{ generation: number; client: LibraryClient; overview?: LibraryOverview; error?: string }>()
+  const { pathname, key: locationKey } = useLocation()
+  const navigate = useNavigate()
   const [scope, setScope] = useState<Scope>(allMedia)
   const [text, setText] = useState('')
   const [kind, setKind] = useState<Query['mediaKind']>()
@@ -158,15 +158,27 @@ function ConnectedLibrary({ client, isFixture, connectionNotice, onDisconnect }:
   const searchInput = useRef<HTMLInputElement>(null)
   const main = useRef<HTMLElement>(null)
 
-  const active = opening?.generation === generation && opening.client === client ? opening : undefined
-  const overview = active?.overview
+  const origin = useRef<{
+    tile: HTMLButtonElement
+    scroll: number
+    entered: boolean
+    entryKey?: string
+    thumbnail?: { id: string; url: string }
+  }>(null)
+  const nextTag = useRef<string | undefined>(undefined)
+  const query = useMemo(() => galleryQuery(scope, text.trim(), kind, filters), [scope, text, kind, filters])
+  const searching = Boolean(query.text)
+  const { controller, library, gallery, viewer } = useBrowse(client)
+  const overview = library.status === 'ready' ? library.overview : undefined
   const ready = overview !== undefined
   const tags = useMemo(() => overview?.tags.toSorted((first, second) => first.title.localeCompare(second.title)) ?? [], [overview])
   const selectedTag = scope.kind === 'tag' ? tags.find(tag => tag.id === scope.id) : undefined
   const scopeLabel = selectedTag?.title ?? (scope.kind === 'untagged' ? 'Untagged' : 'All Media')
-  const query = useMemo(() => galleryQuery(scope, text.trim(), kind, filters), [scope, text, kind, filters])
   const narrowed = Boolean(query.text || query.mediaKind || filters.tagId || filters.from || filters.through)
   const filtersActive = Boolean(filters.tagId || filters.from || filters.through)
+  const galleryTitle = searching ? 'Search results' : scopeLabel
+
+  useLayoutEffect(() => controller.setQuery(query, galleryTitle), [controller, query, galleryTitle])
 
   useEffect(() => {
     function focusSearch(event: KeyboardEvent) {
@@ -180,16 +192,6 @@ function ConnectedLibrary({ client, isFixture, connectionNotice, onDisconnect }:
     window.addEventListener('keydown', focusSearch)
     return () => window.removeEventListener('keydown', focusSearch)
   }, [])
-
-  useEffect(() => {
-    const controller = new AbortController()
-    client.open(controller.signal).then(overview => {
-      if (!controller.signal.aborted) setOpening({ generation, client, overview })
-    }).catch(error => {
-      if (!controller.signal.aborted) setOpening({ generation, client, error: libraryError(error, 'The library could not be opened. Try again.') })
-    })
-    return () => controller.abort()
-  }, [client, generation])
 
   useEffect(() => {
     if (!notice) return
@@ -209,8 +211,57 @@ function ConnectedLibrary({ client, isFixture, connectionNotice, onDisconnect }:
 
   const browseTag = useCallback((id: string) => selectScope({ kind: 'tag', id }, true), [selectScope])
 
+  const showingViewer = pathname === viewerRoute
+  const hasSelection = viewer !== undefined
+  const thumbnail = showingViewer && viewer?.fromGallery ? origin.current?.thumbnail : undefined
+
+  useEffect(() => {
+    const previous = origin.current
+    if (showingViewer) {
+      if (hasSelection && previous) {
+        previous.entered = true
+        previous.entryKey = locationKey
+      } else if (previous?.entryKey !== locationKey || !controller.resumeViewer()) {
+        void navigate(libraryRoute, { replace: true })
+      }
+      return
+    }
+    if (previous && (gallery.status !== 'ready' || !previous.tile.isConnected)) origin.current = null
+    if (!previous?.entered) return
+    previous.entered = false
+    previous.thumbnail = undefined
+    controller.closeViewer()
+    const tag = nextTag.current
+    nextTag.current = undefined
+    if (tag !== undefined) {
+      browseTag(tag)
+      return
+    }
+    requestAnimationFrame(() => {
+      if (origin.current !== previous || previous.entered || !previous.tile.isConnected) return
+      window.scrollTo(0, previous.scroll)
+      previous.tile.focus({ preventScroll: true })
+    })
+  }, [showingViewer, locationKey, hasSelection, gallery.status, navigate, controller, browseTag])
+
+  function openViewer(event: MouseEvent<HTMLButtonElement>, position: number, row: AssetRow) {
+    if (!controller.openViewer(position)) return
+    const tile = event.currentTarget
+    const image = tile.querySelector('img')
+    origin.current = {
+      tile, scroll: window.scrollY, entered: false,
+      thumbnail: row.mediaKind === 'photo' && image?.complete && image.naturalWidth
+        ? { id: row.id, url: image.currentSrc } : undefined,
+    }
+    void navigate(viewerRoute)
+  }
+
+  function closeViewer() {
+    if (showingViewer) void navigate(-1)
+  }
+
   function reopen() {
-    setGeneration(previous => previous + 1)
+    void controller.open()
   }
 
   function importPhoto() {
@@ -252,18 +303,20 @@ function ConnectedLibrary({ client, isFixture, connectionNotice, onDisconnect }:
       </aside>
       <main className="main" id="gallery-main" tabIndex={-1} ref={main}>
         <GalleryResults
-          key={JSON.stringify([generation, overview?.revisionId, ready, active?.error, query])}
+          key={JSON.stringify(query)}
           client={client}
-          query={query}
-          revisionId={overview?.revisionId ?? null}
+          gallery={gallery}
+          searching={searching}
+          usesSearchIndex={searching || Boolean(query.tagIds?.length)}
           scopeLabel={scopeLabel}
-          tags={tags}
           album={selectedTag?.album ? selectedTag : undefined}
           filtered={narrowed}
-          loading={!active}
-          error={active?.error}
+          opening={library.status === 'loading'}
+          libraryFailure={library.status === 'failed' ? libraryError(library.error, 'The library could not be opened. Try again.') : undefined}
+          keptPreviewId={thumbnail?.id}
           onReset={() => selectScope(allMedia, true)}
-          onBrowseTag={browseTag}
+          onOpenViewer={openViewer}
+          onLoadMore={() => void controller.loadMore()}
           onImport={overview?.canWrite ? importPhoto : undefined}
           onCollections={() => setSheet('collections')}
           controls={<div className="toolbar">
@@ -279,11 +332,23 @@ function ConnectedLibrary({ client, isFixture, connectionNotice, onDisconnect }:
             </> : null}
             <span className="spacer" />
             {ready ? <button type="button" className="control" onClick={() => setSheet('filters')}><Icon name="filter" />Filters</button> : null}
-            <button type="button" className="control" disabled={!active} onClick={reopen}>Reopen library</button>
+            <button type="button" className="control" disabled={library.status === 'loading'} onClick={reopen}>Reopen library</button>
           </div>}
         />
       </main>
     </div>
+    {showingViewer && viewer ? <Viewer
+      client={client}
+      selection={viewer}
+      tags={tags}
+      thumbnail={thumbnail}
+      onStep={controller.stepViewer}
+      onClose={closeViewer}
+      onBrowseTag={id => {
+        nextTag.current = id
+        closeViewer()
+      }}
+    /> : null}
     {notice ? <div className="notice" role="status">{notice}</div> : null}
     {sheet === 'collections' ? <Sheet title="Collections" titleId="collections-title" onDismiss={() => setSheet(undefined)}>
       <CollectionNavigation tags={tags} scope={scope} onScope={next => {

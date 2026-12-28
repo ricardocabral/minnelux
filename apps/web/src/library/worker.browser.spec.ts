@@ -1,17 +1,18 @@
 import { expect, test } from '@playwright/test'
+import { libraryProtocolVersion } from './worker-contract.ts'
 
-test('releases a query result when cancellation reaches the worker after its reply', async ({ page }) => {
+test('starts a native module worker and reads a result by position', async ({ page }) => {
   await page.goto('/')
   const started = page.waitForEvent('worker')
   await page.getByRole('button', { name: 'Open sample library' }).click()
   const workerUrl = (await started).url()
 
-  const code = await page.evaluate(async (url) => {
+  const result = await page.evaluate(async ({ url, version }) => {
     const worker = new Worker(url, { type: 'module' })
-    const envelope = { version: 1, sessionId: 'cancellation-test' }
-    function request(operation: string, input: unknown, requestId: string) {
-      return new Promise((resolve) => {
-        function receive({ data }: MessageEvent) {
+    const envelope = { version, sessionId: 'native-worker-test' }
+    function request<T>(operation: string, input: unknown, requestId: string) {
+      return new Promise<T>((resolve) => {
+        function receive({ data }: MessageEvent<T & { requestId: string }>) {
           if (data.requestId !== requestId) return
           worker.removeEventListener('message', receive)
           resolve(data)
@@ -22,18 +23,21 @@ test('releases a query result when cancellation reaches the worker after its rep
     }
 
     try {
-      worker.postMessage({ kind: 'start', version: 0, sessionId: 'old-protocol', source: { kind: 'sample' } })
-      worker.postMessage({ kind: 'start', version: envelope.version, sessionId: envelope.sessionId, source: null })
-      worker.postMessage({ kind: 'start', version: envelope.version, sessionId: envelope.sessionId, source: { kind: 'sample' } })
+      worker.postMessage({ kind: 'start', version: version - 1, sessionId: 'old-protocol', source: { kind: 'sample' } })
+      worker.postMessage({ kind: 'start', ...envelope, source: null })
+      worker.postMessage({ kind: 'start', ...envelope, source: { kind: 'sample' } })
       await request('open', null, 'open')
-      const query = await request('query', {}, 'query') as { value: { handle: string } }
-      worker.postMessage({ ...envelope, requestId: 'cancel-query', operation: 'cancel', input: { requestId: 'query' } })
-      const rows = await request('readRange', { handle: query.value.handle, offset: 0, limit: 1 }, 'rows') as { code?: string }
-      return rows.code
+      const query = await request<{ value: { handle: string; total: number } }>('query', {}, 'query')
+      const { handle, total } = query.value
+      const row = await request<{ value: [{ id: string }] }>('readRange', { handle, offset: 0, limit: 1 }, 'row')
+      const asset = await request<{ value: { id: string } }>('readAsset', { handle, position: 0 }, 'asset')
+      return { total, rowId: row.value[0].id, assetId: asset.value.id }
     } finally {
       worker.terminate()
     }
-  }, workerUrl)
+  }, { url: workerUrl, version: libraryProtocolVersion })
 
-  expect(code).toBe('result-expired')
+  expect(result.total).toBeGreaterThan(0)
+  expect(result.rowId).toBeTruthy()
+  expect(result.assetId).toBe(result.rowId)
 })

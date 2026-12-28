@@ -60,6 +60,52 @@ test('browses the sample collection and opens authorized Flickr details', async 
   expect(remoteMedia).toEqual([])
 })
 
+test('Forward reopens the last viewer position while its gallery result is active', async ({ page }) => {
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Open sample library' }).click()
+  const tile = page.getByRole('button', { name: 'Open Forêt' })
+  await tile.click()
+  const viewer = page.getByRole('dialog')
+  const position = viewer.locator('.viewer-position')
+  const initialPosition = await position.textContent()
+  await page.keyboard.press('ArrowLeft')
+  await expect(position).not.toHaveText(initialPosition!)
+  const lastPosition = await position.textContent()
+
+  await page.goBack()
+  await expect(viewer).toHaveCount(0)
+  await expect(tile).toBeFocused()
+  await page.goForward()
+  await expect(viewer).toBeVisible()
+  await expect(position).toHaveText(lastPosition!)
+})
+
+test('keeps the viewer open when the gallery changes and replaces an unowned viewer route', async ({ page }) => {
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Open sample library' }).click()
+  const tile = page.getByRole('button', { name: 'Open Forêt' })
+  await tile.click()
+  const viewer = page.getByRole('dialog')
+  const position = viewer.locator('.viewer-position')
+  await expect(viewer.getByRole('heading', { name: 'Forêt', exact: true })).toBeVisible()
+  const previousPosition = await position.textContent()
+
+  await page.getByRole('button', { name: 'Videos', exact: true, includeHidden: true }).dispatchEvent('click')
+  await expect(page.locator('.scope-count')).toHaveText('0 items')
+  await expect(viewer).toBeVisible()
+  await expect(position).toHaveText(previousPosition!)
+  await expect(viewer.getByRole('heading', { name: 'Forêt', exact: true })).toBeVisible()
+  await page.keyboard.press('ArrowLeft')
+  await expect(position).not.toHaveText(previousPosition!)
+
+  await page.goBack()
+  await expect(viewer).toHaveCount(0)
+  await expect(tile).toHaveCount(0)
+  await page.goForward()
+  await expect(page).toHaveURL(/#\/library$/)
+  await expect(viewer).toHaveCount(0)
+})
+
 test('shows the preview while the viewer loads the photo original', async ({ page, context }) => {
   let originalReads = 0
   let releaseOriginal!: () => void

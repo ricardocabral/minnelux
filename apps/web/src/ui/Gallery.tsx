@@ -1,19 +1,17 @@
 import { type FormEvent, type MouseEvent, type ReactNode, useEffect, useRef, useState } from 'react'
-import { useLocation, useNavigate } from 'react-router'
 import type { TagV1 } from '../library/contract.ts'
-import type { AssetRow, LibraryClient, ResultHandle } from '../library/worker-contract.ts'
+import type { GalleryState } from '../library/browse-controller.ts'
+import type { AssetRow, LibraryClient } from '../library/worker-contract.ts'
 import type { Query } from '../search/contract.ts'
 import { searchTerms } from '../search/search.ts'
 import { Icon, Sheet, countLabel, libraryError, useStoredImage } from './components.tsx'
 import { AlbumDetails } from './Details.tsx'
-import { Viewer, viewerRoute } from './Viewer.tsx'
 
 export type Scope = { kind: 'all' } | { kind: 'untagged' } | { kind: 'tag'; id: string }
 export type Filters = { tagId: string; from: string; through: string }
 export const emptyFilters: Filters = { tagId: '', from: '', through: '' }
 export const allMedia: Scope = { kind: 'all' }
 export const libraryRoute = '/library'
-const pageSize = 48
 const monthName = new Intl.DateTimeFormat('en', { month: 'long', year: 'numeric', timeZone: 'UTC' })
 const normalize = (value: string) => value.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
 
@@ -93,161 +91,66 @@ export function FiltersSheet({ tags, filters, onApply, onDismiss }: {
   </Sheet>
 }
 
-export function GalleryResults({ client, query, revisionId, scopeLabel, tags, filtered, album, controls, loading, error, onReset, onBrowseTag, onImport, onCollections }: {
+export function GalleryResults({
+  client, gallery, searching, usesSearchIndex, scopeLabel, filtered, album, controls, opening, libraryFailure, keptPreviewId,
+  onReset, onOpenViewer, onLoadMore, onImport, onCollections,
+}: {
   client: LibraryClient
-  query: Query
-  revisionId: string | null
+  gallery: GalleryState
+  searching: boolean
+  usesSearchIndex: boolean
   scopeLabel: string
-  tags: readonly TagV1[]
   filtered: boolean
   album?: TagV1
   controls: ReactNode
-  loading: boolean
-  error?: string
+  opening: boolean
+  libraryFailure?: string
+  keptPreviewId?: string
   onReset: () => void
-  onBrowseTag: (id: string) => void
+  onOpenViewer: (event: MouseEvent<HTMLButtonElement>, position: number, row: AssetRow) => void
+  onLoadMore: () => void
   onImport?: () => void
   onCollections: () => void
 }) {
-  const navigate = useNavigate()
-  const { pathname } = useLocation()
-  const showingViewer = pathname === viewerRoute
-  const enteredViewer = useRef(false)
-  const [page, setPage] = useState<{ result?: ResultHandle; rows: AssetRow[]; error?: string }>({ rows: [] })
-  const [pageError, setPageError] = useState<string>()
-  const [loadingMore, setLoadingMore] = useState(false)
-  const pageRead = useRef<AbortController | undefined>(undefined)
-  const [viewerPosition, setViewerPosition] = useState<number | null>(null)
-  const [openedThumbnail, setOpenedThumbnail] = useState<{ handle: string; id: string; url: string }>()
-  const origin = useRef<{ index: number; scroll: number; tile: HTMLButtonElement } | undefined>(undefined)
-  const nextTag = useRef<string | undefined>(undefined)
-
-  useEffect(() => {
-    if (loading || error) return
-    const controller = new AbortController()
-    let handle: string | undefined
-    async function load() {
-      try {
-        const result = await client.query(query, controller.signal)
-        if (controller.signal.aborted) {
-          void client.release(result.handle).catch(() => {})
-          return
-        }
-        handle = result.handle
-        if (result.revisionId !== revisionId) throw new Error('stale')
-        const rows = result.total ? await client.readRange(result.handle, 0, pageSize, controller.signal) : []
-        if (!controller.signal.aborted) setPage({ result, rows })
-      } catch (error) {
-        const fallback = query.text || query.tagIds?.length ? 'Search is unavailable. Browse All Media or try again.'
-          : 'The gallery could not be loaded. Try reopening the library.'
-        if (!controller.signal.aborted) setPage({ rows: [], error: libraryError(error, fallback) })
-      }
-    }
-    void load()
-    return () => {
-      controller.abort()
-      pageRead.current?.abort()
-      if (handle) void client.release(handle).catch(() => {})
-    }
-  }, [client, query, revisionId, loading, error])
-
-  useEffect(() => {
-    if (showingViewer) {
-      if (origin.current) enteredViewer.current = true
-      else void navigate(libraryRoute, { replace: true })
-      return
-    }
-    if (!enteredViewer.current) return
-    enteredViewer.current = false
-    if (nextTag.current !== undefined) {
-      onBrowseTag(nextTag.current)
-      nextTag.current = undefined
-      return
-    }
-    const previous = origin.current
-    if (previous) requestAnimationFrame(() => {
-      if (!previous.tile.isConnected) return
-      window.scrollTo(0, previous.scroll)
-      previous.tile.focus({ preventScroll: true })
-    })
-  }, [showingViewer, navigate, onBrowseTag])
-
-  const { result, rows } = page
-  const text = Boolean(query.text)
-  const title = text ? 'Search results' : scopeLabel
-  const rowGroups = new Map<string, { row: AssetRow; index: number }[]>()
-  for (const [index, row] of rows.entries()) {
+  const title = searching ? 'Search results' : scopeLabel
+  const page = gallery.status === 'ready' ? gallery : undefined
+  const rowGroups = new Map<string, { row: AssetRow; position: number }[]>()
+  for (const [position, row] of (page?.rows ?? []).entries()) {
     const date = (row.capturedAt?.wallTime ?? row.addedAt).slice(0, 7)
-    const group = text ? 'Best matches' : monthName.format(new Date(`${date}-01T00:00:00Z`))
+    const group = searching ? 'Best matches' : monthName.format(new Date(`${date}-01T00:00:00Z`))
     const existing = rowGroups.get(group)
-    if (existing) existing.push({ row, index })
-    else rowGroups.set(group, [{ row, index }])
+    if (existing) existing.push({ row, position })
+    else rowGroups.set(group, [{ row, position }])
   }
 
-  async function loadMore() {
-    if (!result || pageRead.current || rows.length >= result.total) return
-    const controller = new AbortController()
-    pageRead.current = controller
-    setLoadingMore(true)
-    setPageError(undefined)
-    try {
-      const next = await client.readRange(result.handle, rows.length, pageSize, controller.signal)
-      if (!next.length) throw new Error('missing')
-      if (!controller.signal.aborted) setPage({ result, rows: [...rows, ...next] })
-    } catch (error) {
-      if (!controller.signal.aborted) setPageError(libraryError(error, 'Could not load more items. Try again.'))
-    } finally {
-      pageRead.current = undefined
-      if (!controller.signal.aborted) setLoadingMore(false)
-    }
-  }
+  const failure = gallery.status === 'failed' ? libraryError(gallery.error, usesSearchIndex
+    ? 'Search is unavailable. Browse All Media or try again.'
+    : 'The gallery could not be loaded. Try reopening the library.') : libraryFailure
+  const count = page && countLabel(page.total, searching ? 'result' : 'item')
 
-  function openViewer(event: MouseEvent<HTMLButtonElement>, index: number) {
-    const tile = event.currentTarget
-    origin.current = { index, scroll: window.scrollY, tile }
-    const row = rows[index]
-    const image = tile.querySelector('img')
-    setOpenedThumbnail(result && row?.mediaKind === 'photo' && image?.complete && image.naturalWidth
-      ? { handle: result.handle, id: row.id, url: image.currentSrc }
-      : undefined)
-    void navigate(viewerRoute)
-    setViewerPosition(index)
-  }
-
-  function closeViewer() {
-    if (showingViewer) void navigate(-1)
-  }
-
-  const failure = page.error ?? error
-  const count = result ? countLabel(result.total, text ? 'result' : 'item') : undefined
   return <>
     <div className="heading">
       <div>
         <h1>{title}</h1>
-        <p className="scope-count" role="status">{count ? count + (text && scopeLabel !== 'All Media' ? ` in ${scopeLabel}` : '')
-          : failure ? '' : loading ? 'Opening library…' : 'Loading items…'}</p>
+        <p className="scope-count" role="status">{count ? count + (searching && scopeLabel !== 'All Media' ? ` in ${scopeLabel}` : '')
+          : failure ? '' : opening ? 'Opening library…' : 'Loading items…'}</p>
       </div>
       <button type="button" className="control mobile-collections" onClick={onCollections}>
         <Icon name="collections" />Collections
       </button>
     </div>
     {controls}
-    {album && !text ? <AlbumDetails client={client} tag={album} /> : null}
+    {album && !searching ? <AlbumDetails client={client} tag={album} /> : null}
     {failure ? <section className="empty">
       <h2>Library unavailable</h2>
       <p role="alert">{failure}</p>
       {filtered || scopeLabel !== 'All Media' ? <button type="button" className="control" onClick={onReset}>Browse All Media</button> : null}
-    </section> : result ? renderGallery(result) : null}
-  </>
-
-  function renderGallery(result: ResultHandle) {
-    const thumbnail = showingViewer && openedThumbnail?.handle === result.handle ? openedThumbnail : undefined
-    return <>
+    </section> : page ? <>
       {rowGroups.size ? [...rowGroups].map(([group, items]) => <section className="collection-group" key={group}>
-        <h2 className="group-title">{group}<span>{countLabel(rowGroups.size === 1 && text ? result.total : items.length, 'item')}</span></h2>
+        <h2 className="group-title">{group}<span>{countLabel(rowGroups.size === 1 && searching ? page.total : items.length, 'item')}</span></h2>
         <div className="grid">
-          {items.map(({ row, index }) => <GalleryTile key={row.id} row={row} client={client}
-            keepPreview={thumbnail?.id === row.id} onOpen={event => openViewer(event, index)} />)}
+          {items.map(({ row, position }) => <GalleryTile key={row.id} row={row} client={client}
+            keepPreview={keptPreviewId === row.id} onOpen={event => onOpenViewer(event, position, row)} />)}
         </div>
       </section>) : <section className="empty">
         <h2>{filtered ? 'No matches' : 'No items here yet'}</h2>
@@ -255,29 +158,16 @@ export function GalleryResults({ client, query, revisionId, scopeLabel, tags, fi
         {scopeLabel !== 'All Media' || filtered ? <button type="button" className="control" onClick={onReset}>Browse All Media</button>
           : onImport ? <button type="button" className="control primary" onClick={onImport}>Import a photo</button> : null}
       </section>}
-      {pageError ? <p role="alert" className="form-error">{pageError}</p> : null}
-      {rows.length < result.total ? <div className="more-results">
-        <button type="button" className="control" onClick={() => void loadMore()} disabled={loadingMore}>
-          {loadingMore ? 'Loading more…' : 'Load more'}
+      {page.pageError === undefined ? null : <p role="alert" className="form-error">
+        {libraryError(page.pageError, 'Could not load more items. Try again.')}
+      </p>}
+      {page.rows.length < page.total ? <div className="more-results">
+        <button type="button" className="control" onClick={onLoadMore} disabled={page.loadingMore}>
+          {page.loadingMore ? 'Loading more…' : 'Load more'}
         </button>
       </div> : null}
-      {showingViewer && viewerPosition !== null ? <Viewer
-        client={client}
-        result={result}
-        rows={rows}
-        label={title}
-        tags={tags}
-        position={viewerPosition}
-        thumbnail={thumbnail}
-        onStep={setViewerPosition}
-        onClose={closeViewer}
-        onBrowseTag={id => {
-          nextTag.current = id
-          closeViewer()
-        }}
-      /> : null}
-    </>
-  }
+    </> : null}
+  </>
 }
 
 function GalleryTile({ row, client, keepPreview, onOpen }: {

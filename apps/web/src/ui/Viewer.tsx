@@ -1,55 +1,34 @@
 import { type CSSProperties, useEffect, useRef, useState } from 'react'
 import { displayRotation } from '../../../flickr-import/preview.mjs'
+import type { ReadSelectedOriginal, ViewerSelection } from '../library/browse-controller.ts'
 import type { AssetV1, TagV1 } from '../library/contract.ts'
 import { loadPhotoOriginal, type DecodedPhoto } from '../library/photo-display.ts'
-import type { AssetRow, LibraryClient, ResultHandle } from '../library/worker-contract.ts'
+import type { LibraryClient } from '../library/worker-contract.ts'
 import { AssetDetails } from './Details.tsx'
 import { Icon, Modal, libraryError, useStoredImage } from './components.tsx'
 
 const shortDate = new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeZone: 'UTC' })
 export const viewerRoute = '/viewer'
 
-export function Viewer({ client, result, rows, label, tags, position, thumbnail, onStep, onClose, onBrowseTag }: {
+export function Viewer({ client, selection, tags, thumbnail, onStep, onClose, onBrowseTag }: {
   client: LibraryClient
-  result: ResultHandle
-  rows: readonly AssetRow[]
-  label: string
+  selection: ViewerSelection
   tags: readonly TagV1[]
-  position: number
   thumbnail?: { id: string; url: string }
   onStep: (position: number) => void
   onClose: () => void
   onBrowseTag: (tagId: string) => void
 }) {
+  const { position, total, title: label, row, detail } = selection
+  const asset = detail?.status === 'ready' ? detail.asset : undefined
+  const readOriginal = detail?.status === 'ready' ? detail.readOriginal : undefined
   const [showDetails, setShowDetails] = useState(() => !window.matchMedia('(max-width: 740px)').matches)
   const [zoomedAt, setZoomedAt] = useState<number>()
   const zoom = zoomedAt === position
   const touch = useRef<{ x: number; y: number } | undefined>(undefined)
-  const row = rows[position]
-  const [loadedDetail, setDetail] = useState<{ handle: string; position: number; asset?: AssetV1; error?: string }>()
-  const detail = loadedDetail?.handle === result.handle && loadedDetail.position === position ? loadedDetail : undefined
-  const asset = detail?.asset
-  const rowId = row?.id
-
-  useEffect(() => {
-    const controller = new AbortController()
-    async function read() {
-      try {
-        const id = rowId ?? (await client.readRange(result.handle, position, 1, controller.signal))[0]?.id
-        if (!id) throw new Error('missing')
-        const asset = await client.readAsset(result.handle, id, controller.signal)
-        if (!controller.signal.aborted) setDetail({ handle: result.handle, position, asset })
-      } catch (error) {
-        if (!controller.signal.aborted) setDetail({ handle: result.handle, position, error: libraryError(error, 'Media details are unavailable.') })
-      }
-    }
-    void read()
-    return () => controller.abort()
-  }, [client, position, result.handle, rowId])
-
   function step(delta: number) {
     const next = position + delta
-    if (next >= 0 && next < result.total) {
+    if (next >= 0 && next < total) {
       setZoomedAt(undefined)
       onStep(next)
     }
@@ -63,9 +42,9 @@ export function Viewer({ client, result, rows, label, tags, position, thumbnail,
   const media = asset ?? row
   const mediaId = media?.id
   const hasPreview = asset ? asset.previews.length > 0 : row?.hasPreview
-  const previewError = detail?.error
+  const detailError = detail?.status === 'failed' ? libraryError(detail.error, 'Media details are unavailable.') : undefined
   const isPhoto = media?.mediaKind === 'photo'
-  const original = useOriginalImage(client, result.handle, asset?.mediaKind === 'photo' ? asset : undefined)
+  const original = useOriginalImage(readOriginal, asset?.mediaKind === 'photo' ? asset : undefined)
   const rotation = asset ? displayRotation(asset.metadata) : 0
   const allowZoom = isPhoto && (hasPreview || original.image)
 
@@ -74,7 +53,7 @@ export function Viewer({ client, result, rows, label, tags, position, thumbnail,
       <button type="button" className="control icon-button" aria-label="Close viewer" onClick={onClose}><Icon name="close" /></button>
       <div className="viewer-context">
         <span>{label}</span>
-        <span className="viewer-position" aria-live="polite">{position + 1} of {result.total}</span>
+        <span className="viewer-position" aria-live="polite">{position + 1} of {total}</span>
       </div>
       <button type="button" className="control icon-button" aria-label="Details" aria-expanded={showDetails} aria-controls="viewer-info" onClick={() => setShowDetails(!showDetails)}>
         <Icon name="info" />
@@ -98,16 +77,16 @@ export function Viewer({ client, result, rows, label, tags, position, thumbnail,
           }}
           onTouchCancel={() => { touch.current = undefined }}
         >
-          <ViewerImage key={JSON.stringify([result.handle, position])} client={client} previewId={hasPreview ? mediaId : undefined}
+          <ViewerImage key={position} client={client} previewId={hasPreview ? mediaId : undefined}
             thumbnailUrl={thumbnail?.id === mediaId ? thumbnail?.url : undefined}
             original={original.image} rotation={rotation} title={title} isPhoto={isPhoto}
-            pending={(!media && !previewError) || Boolean(isPhoto && !detail) || original.loading} onZoom={allowZoom ? toggleZoom : undefined} />
+            pending={(!media && !detailError) || Boolean(isPhoto && !detail) || original.loading} onZoom={allowZoom ? toggleZoom : undefined} />
         </div>
-        <button type="button" className="control icon-button" aria-label="Next item" disabled={position >= result.total - 1} onClick={() => step(1)}><Icon name="right" /></button>
+        <button type="button" className="control icon-button" aria-label="Next item" disabled={position >= total - 1} onClick={() => step(1)}><Icon name="right" /></button>
       </div>
       <aside className="viewer-info" id="viewer-info" aria-label="Media details" hidden={!showDetails}>
         {asset ? <AssetDetails asset={asset} tags={tags} onBrowseTag={onBrowseTag} />
-          : previewError ? <p role="alert">{previewError}</p> : <p role="status">Loading details…</p>}
+          : detailError ? <p role="alert">{detailError}</p> : <p role="status">Loading details…</p>}
       </aside>
     </div>
     <footer className="viewer-footer" onKeyDown={keyNavigate}>
@@ -115,7 +94,7 @@ export function Viewer({ client, result, rows, label, tags, position, thumbnail,
         <h2 id="viewer-title">{title}</h2>
         {date ? <p>{date}</p> : null}
       </div>
-      <ViewerTools key={`${result.handle}:${position}`} client={client} handle={result.handle}
+      <ViewerTools key={position} readOriginal={readOriginal}
         photo={asset?.mediaKind === 'photo' ? asset : undefined}
         zoom={zoom} onZoom={allowZoom ? toggleZoom : undefined} />
     </footer>
@@ -134,9 +113,8 @@ export function Viewer({ client, result, rows, label, tags, position, thumbnail,
   }
 }
 
-function ViewerTools({ client, handle, photo, zoom, onZoom }: {
-  client: LibraryClient
-  handle: string
+function ViewerTools({ readOriginal, photo, zoom, onZoom }: {
+  readOriginal?: ReadSelectedOriginal
   photo?: AssetV1
   zoom: boolean
   onZoom?: () => void
@@ -147,12 +125,12 @@ function ViewerTools({ client, handle, photo, zoom, onZoom }: {
   useEffect(() => () => active.current?.abort(), [])
 
   async function downloadOriginal() {
-    if (!photo || active.current) return
+    if (!photo || !readOriginal || active.current) return
     const controller = new AbortController()
     active.current = controller
     setDownload({ status: 'pending' })
     try {
-      const blob = await client.readOriginal(handle, photo.id, controller.signal)
+      const blob = await readOriginal(controller.signal)
       if (controller.signal.aborted) return
       const url = URL.createObjectURL(blob)
       const link = document.createElement('a')
@@ -184,21 +162,21 @@ function ViewerTools({ client, handle, photo, zoom, onZoom }: {
   </div>
 }
 
-function useOriginalImage(client: LibraryClient, handle: string, photo?: AssetV1) {
+function useOriginalImage(readOriginal?: ReadSelectedOriginal, photo?: AssetV1) {
   const [read, setRead] = useState<{
-    client: LibraryClient; handle: string; photo: AssetV1; signal: AbortSignal; image?: DecodedPhoto
+    readOriginal: ReadSelectedOriginal; photo: AssetV1; signal: AbortSignal; image?: DecodedPhoto
   }>()
-  const active = read?.client === client && read.handle === handle && read.photo === photo && !read.signal.aborted ? read : undefined
+  const active = read && read.readOriginal === readOriginal && read.photo === photo && !read.signal.aborted ? read : undefined
 
   useEffect(() => {
-    if (!photo) return
-    const resource = loadPhotoOriginal(client, handle, photo)
+    if (!photo || !readOriginal) return
+    const resource = loadPhotoOriginal(readOriginal, photo.original)
     const { signal } = resource
     resource.ready.catch(() => undefined).then(image => {
-      if (!signal.aborted) setRead({ client, handle, photo, signal, image })
+      if (!signal.aborted) setRead({ readOriginal, photo, signal, image })
     })
     return resource.close
-  }, [client, handle, photo])
+  }, [readOriginal, photo])
 
   return { image: active?.image, loading: photo !== undefined && active === undefined }
 }

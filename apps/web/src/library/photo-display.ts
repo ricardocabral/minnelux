@@ -1,13 +1,13 @@
 import { maxPreviewBytes, previewImageTypes, readPreviewImage } from '../../../flickr-import/preview.mjs'
 import type { StoredObjectRef } from './contract.ts'
-import type { LibraryClient } from './worker-contract.ts'
+import type { ReadSelectedOriginal } from './browse-controller.ts'
 
 export type DecodedPhoto = { url: string; width: number; height: number }
 
-export function loadPhotoOriginal(client: Pick<LibraryClient, 'readOriginal'>, handle: string, photo: {
-  id: string
-  original: Pick<StoredObjectRef, 'byteLength' | 'mimeType'>
-}) {
+export function loadPhotoOriginal(
+  readOriginal: ReadSelectedOriginal,
+  original: Pick<StoredObjectRef, 'byteLength' | 'mimeType'>,
+) {
   const controller = new AbortController()
   const { signal } = controller
   let url: string | undefined
@@ -21,10 +21,10 @@ export function loadPhotoOriginal(client: Pick<LibraryClient, 'readOriginal'>, h
   }
 
   async function load(): Promise<DecodedPhoto | undefined> {
-    const { byteLength, mimeType } = photo.original
+    const { byteLength, mimeType } = original
     if (byteLength > maxPreviewBytes || !previewImageTypes.has(mimeType)) return undefined
 
-    const blob = await client.readOriginal(handle, photo.id, signal)
+    const blob = await readOriginal(signal)
     if (!await readPreviewImage(blob, mimeType)) return undefined
     signal.throwIfAborted()
     url = URL.createObjectURL(blob)
