@@ -3,18 +3,19 @@ import objectFixture from '../library/fixtures/flickr-v1.json' with { type: 'jso
 
 const token = 'fixture-google-access-token'
 
-async function mockGoogle(context: BrowserContext, expiresIn = 3600) {
+async function mockGoogle(context: BrowserContext, expiresIn = 3600, tokens = [token]) {
   const cors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'authorization' }
   let signIns = 0
   let storageReads = 0
   let rejected = false
   await context.route('https://accounts.google.com/gsi/client', route => {
+    const accessToken = tokens[Math.min(signIns, tokens.length - 1)]
     signIns++
     return route.fulfill({ contentType: 'application/javascript', body: `
       window.google = { accounts: { oauth2: { initTokenClient(config) {
         return { requestAccessToken() {
           config.callback({
-            access_token: '${token}', token_type: 'Bearer', expires_in: ${expiresIn},
+            access_token: ${JSON.stringify(accessToken)}, token_type: 'Bearer', expires_in: ${expiresIn},
             scope: 'openid https://www.googleapis.com/auth/devstorage.read_only',
           })
         } }
@@ -28,7 +29,7 @@ async function mockGoogle(context: BrowserContext, expiresIn = 3600) {
   await context.route('https://storage.googleapis.com/**', async route => {
     if (route.request().method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors })
     storageReads++
-    expect(await route.request().headerValue('authorization')).toBe('Bearer ' + token)
+    expect(tokens.map(accessToken => 'Bearer ' + accessToken)).toContain(await route.request().headerValue('authorization'))
     if (rejected) return route.fulfill({ status: 401, headers: cors })
     const url = new URL(route.request().url())
     expect(url.pathname).toMatch(/\/b\/sample-bucket\/o\//)
@@ -98,6 +99,51 @@ test('restores a remembered Google login in the same browser and clears it on di
   expect(JSON.stringify(await context.storageState({ indexedDB: true }))).not.toContain(token)
   await page.reload()
   await expect(page.getByRole('button', { name: 'Connect to Google Cloud Storage' })).toBeVisible()
+})
+
+function savedLoginId(page: Page) {
+  return page.evaluate(async () => {
+    const database = await new Promise<IDBDatabase>((resolve, reject) => {
+      const open = indexedDB.open('minnelux-logins', 1)
+      open.onsuccess = () => resolve(open.result)
+      open.onerror = () => reject(open.error)
+    })
+    try {
+      return await new Promise<string | undefined>((resolve, reject) => {
+        const read = database.transaction('logins').objectStore('logins').get('google')
+        read.onsuccess = () => resolve(read.result?.id)
+        read.onerror = () => reject(read.error)
+      })
+    } finally {
+      database.close()
+    }
+  })
+}
+
+test('disconnecting an older tab keeps the newer saved Google login', async ({ page, context }) => {
+  const replacementToken = 'replacement-google-access-token'
+  const google = await mockGoogle(context, 3600, [token, replacementToken])
+  const newer = await context.newPage()
+  await openGoogleForm(page)
+  await openGoogleForm(newer)
+  await page.getByRole('checkbox', { name: 'Remember login' }).check()
+  await newer.getByRole('checkbox', { name: 'Remember login' }).check()
+
+  await connectGoogle(page)
+  const olderId = await savedLoginId(page)
+  await connectGoogle(newer)
+  const newerId = await savedLoginId(newer)
+  expect(olderId).toBeDefined()
+  expect(newerId).toBeDefined()
+  expect(newerId).not.toBe(olderId)
+
+  await page.getByRole('button', { name: 'Disconnect' }).click()
+  await expect(page.getByRole('button', { name: 'Connect to Google Cloud Storage' })).toBeVisible()
+  expect(await savedLoginId(page)).toBe(newerId)
+  expect(JSON.stringify(await context.storageState({ indexedDB: true }))).toContain(replacementToken)
+  await page.reload()
+  await expect(page.getByRole('button', { name: 'Open Forêt', exact: true }).locator('img')).toHaveAttribute('src', /^blob:/)
+  expect(google.signIns).toBe(2)
 })
 
 test('discards a remembered token that expired while the app was closed', async ({ page, context }) => {
